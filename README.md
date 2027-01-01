@@ -166,6 +166,16 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 > 首次部署前需要在仓库 **Settings → Pages → Build and deployment → Source** 选择 **GitHub Actions**（或调用 `POST /repos/{owner}/{repo}/pages` 并设 `build_type=workflow`）一次；之后推送即可自动发布。工作流里的 `GITHUB_TOKEN` 没有创建 Pages 站点的权限，所以这一步需要仓库管理员手动完成。
 
+### 每次部署必须 bump 版本（缓存维护）
+
+GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v3`）：
+
+1. `sw.js`：`var CACHE = 'wbc-shell-v3'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
+2. `index.html`：`<html data-build="v3">`、`styles.css?v=3`、`js/api.js?v=3`、`js/app.js?v=3` 以及页脚小字 `build v3` 同步更新；
+3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v3`。
+
+`sw.js` 的导航与静态资源都采用 **network-first**（`fetch(..., {cache:'no-store'})` 绕过 HTTP 缓存，成功后写回新缓存，离线时回退缓存），所以只要 HTML 与资源 URL 的版本号变了，旧缓存会自动失效并被清理。用户侧若仍看到旧界面，做一次**强制刷新**（下拉刷新/清除该站点数据）或**无痕窗口**打开验证即可。
+
 ---
 
 ## 已知限制
