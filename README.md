@@ -147,6 +147,8 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 部署：推送到 `main` 分支会触发 `.github/workflows/deploy-pages.yml`，通过 GitHub Pages 发布静态站点；也可以在 Actions 页手动 `workflow_dispatch`。
 
+> 首次部署前需要在仓库 **Settings → Pages → Build and deployment → Source** 选择 **GitHub Actions**（或调用 `POST /repos/{owner}/{repo}/pages` 并设 `build_type=workflow`）一次；之后推送即可自动发布。工作流里的 `GITHUB_TOKEN` 没有创建 Pages 站点的权限，所以这一步需要仓库管理员手动完成。
+
 ---
 
 ## 已知限制
