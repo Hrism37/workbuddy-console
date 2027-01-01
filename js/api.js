@@ -74,6 +74,29 @@
       .replace(/'/g, '&#39;');
   };
 
+  /**
+   * 仓库地址归一化：接受 owner/name、完整 GitHub URL（含 .git / 尾斜杠 / 首尾空白）、
+   * SSH 形式 git@github.com:owner/name.git 或 ssh://git@github.com/owner/name.git。
+   * 返回 {owner, repo}；无法识别返回 null。
+   */
+  WB.parseRepoInput = function (input) {
+    var s = String(input || '').trim();
+    if (!s) return null;
+    s = s.replace(/^ssh:\/\/git@github\.com\//i, '');
+    s = s.replace(/^git@github\.com:/i, '');
+    s = s.replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, '');
+    s = s.replace(/[?#].*$/, '');
+    s = s.replace(/\/+$/, '');
+    s = s.replace(/\.git$/i, '');
+    var parts = s.split('/');
+    if (parts.length !== 2) return null;
+    var owner = parts[0].trim();
+    var repo = parts[1].trim();
+    if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) return null;
+    if (/^\.+$/.test(owner) || /^\.+$/.test(repo)) return null;
+    return { owner: owner, repo: repo };
+  };
+
   /** 生成浏览器内随机标识（crypto 可用时优先，否则退化为时间戳 + 随机数） */
   WB.randomId = function (prefix) {
     var bytes = new Uint8Array(5);
@@ -439,6 +462,37 @@
     var repo = await this.request('GET', this._url(''));
     if (!repo || typeof repo !== 'object') throw new GhError('仓库信息读取失败', 500, null);
     return repo;
+  };
+
+  /** 当前令牌所属账号（GET /user）——用于连接自检提示 */
+  GhClient.prototype.getUser = async function () {
+    var user = await this.request('GET', '/user');
+    if (!user || typeof user !== 'object') throw new GhError('令牌账号信息读取失败', 500, null);
+    return user;
+  };
+
+  /** 令牌可见仓库列表（GET /user/repos），用于连接页的仓库选择器 */
+  GhClient.prototype.listMyRepos = async function () {
+    var data = await this.request(
+      'GET',
+      '/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member'
+    );
+    if (!Array.isArray(data)) throw new GhError('仓库列表读取失败', 500, null);
+    return data;
+  };
+
+  /** 探测分支是否存在（GET /repos/{o}/{r}/branches/{branch}）；404 返回 null */
+  GhClient.prototype.getBranch = async function (branch) {
+    try {
+      var data = await this.request(
+        'GET',
+        this._url('/branches/' + encodeURIComponent(String(branch || '')))
+      );
+      return data && typeof data === 'object' ? data : null;
+    } catch (e) {
+      if (e.status === 404) return null;
+      throw e;
+    }
   };
 
   /** 读取 contents API 中的文件；不存在返回 {exists:false}，其它错误抛出 */
