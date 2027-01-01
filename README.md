@@ -47,6 +47,10 @@
 - `login_action.py` 的输出只显示脱敏手机号，`refresh_token` / `access_token` 只写入账号池文件，**不进入 workflow 输入或日志**。
 - `sms_code` 是 5 分钟短命验证码，会出现在**私有仓库**的 run 元数据与步骤 env 中（GitHub Actions 的平台行为）；因此仓库必须保持私有，且验证码用过即废。
 - 若手机号已在其它分片，`login` 会把它移入目标分片并保留原模式/启用状态，同时保留跨分片容量校验（每分片 ≤ 2）。
+- 发送/登录失败时，中控会读取失败 job 的日志（`GET actions/runs/{id}/jobs` → `GET actions/jobs/{id}/logs`），**只提取并显示关键那一行**（如「验证码发送失败：发送太频繁，请稍后再试」），不会展示整段日志。
+- 「获取验证码」发送成功后按钮冷却 60 秒并显示倒计时，避免连续点击触发 WorkBuddy 官方限流；若失败原因含「发送太频繁」，界面会明确提示「上一次其实已经发送成功，请先看短信；等 1–2 分钟再试，只点一次」。
+- 即使发送失败，验证码输入框和「添加账号」按钮仍然可用：上一次发送可能其实已成功，用户可直接填写已收到的验证码提交（提交时若手机号与最近一次发送的不一致会要求重新获取）。
+- 连续快速点击时，中控在 `created_at ≥ 点击时间` 的运行里取**最早**的那条（才是本次 dispatch 触发的），避免把后一次点击的运行当成前一次的结果。
 - 也可以在 Actions 页手动运行「WorkBuddy 短信登录（中控触发）」：先 `action=send`，再 `action=login` 并填验证码。
 
 ---
@@ -168,11 +172,11 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 ### 每次部署必须 bump 版本（缓存维护）
 
-GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v4`）：
+GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v6`）：
 
-1. `sw.js`：`var CACHE = 'wbc-shell-v4'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
-2. `index.html`：`<html data-build="v4">`、`styles.css?v=4`、`js/api.js?v=4`、`js/app.js?v=4` 以及页脚小字 `build v4` 同步更新；
-3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v4`。
+1. `sw.js`：`var CACHE = 'wbc-shell-v6'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
+2. `index.html`：`<html data-build="v6">`、`styles.css?v=6`、`js/api.js?v=6`、`js/app.js?v=6` 以及页脚小字 `build v6` 同步更新；
+3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v6`。
 
 `sw.js` 的导航与静态资源都采用 **network-first**（`fetch(..., {cache:'no-store'})` 绕过 HTTP 缓存，成功后写回新缓存，离线时回退缓存），所以只要 HTML 与资源 URL 的版本号变了，旧缓存会自动失效并被清理。用户侧若仍看到旧界面，做一次**强制刷新**（下拉刷新/清除该站点数据）或**无痕窗口**打开验证即可。
 
@@ -187,6 +191,20 @@ GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP �
 3. **仓库名拼错或粘贴成链接**：仓库框支持 `owner/name`、`https://github.com/owner/repo`、`https://github.com/owner/repo.git`、`git@github.com:owner/repo.git`，会自动拆出并归一化；PAT 填好并离开输入框后，还会出现「从令牌可见仓库选择」下拉，直接点选即可填好仓库与默认分支。
 4. **分支大小写/不存在**：分支框留空即用默认分支；如果填写的分支只与默认分支大小写不同（例如 `MAin`），或该分支不存在，连接时会自动改用默认分支并提示「已改用默认分支 main」。连接成功后展开主界面的「**必需文件检查**」可确认 `shards.json`、`pool.json`、`.github/workflows/workbuddy.yml`、`.github/workflows/workbuddy-login.yml` 是否在当前分支上。
 5. **401 / 403**：401 表示 PAT 无效或已过期（重新创建）；403 表示权限不足或被限流（检查仓库勾选与权限，稍后再试）。
+
+---
+
+## 排错：触发运行报 403（权限不足）
+
+点「获取验证码」或「立即运行」时提示 `权限不足（HTTP 403）`（附有 GitHub 原文，例如 `Resource not accessible by personal access token`）：
+
+1. **中控会自动回退**：先尝试 `POST /actions/workflows/{file}/dispatches`（workflow_dispatch，需要 Actions 写权限），若返回 403/404，会自动改用 `POST /repos/{o}/{r}/dispatches`（`repository_dispatch`，事件 `wbc-login` / `wbc-run`，fine-grained PAT 只需该仓库的 **Contents: Read and write**）。成功回退时页面照常显示「已触发」。
+2. **私有仓库工作流必须已更新**：`workbuddy-login.yml` 需在 `on:` 下声明 `repository_dispatch: types: [wbc-login]`，`workbuddy.yml` 需声明 `repository_dispatch: types: [wbc-run]`（分片工作流 `workbuddy-shard-*.yml` 同理，`types: [wbc-run]`）。若回退触发后 45 秒内没有出现新运行，页面会提示「已用 repository_dispatch 触发，但仓库里没有工作流监听 wbc-login / wbc-run，需要先更新私有仓库的工作流」。
+3. **两个通道都失败**：页面会自动展开「**触发诊断**」面板，显示：令牌类型（只显示 `github_pat_` / `ghp_` 等前缀与长度，绝不显示令牌本身）、令牌账号、仓库 `permissions`（pull/push/admin）、Actions 读是否可用、两处原始报错，以及一行结论。常见结论：
+   - 两者都 403 → fine-grained PAT 请把该仓库的 **Contents** 设为 **Read and write**；classic PAT 需要 `repo`（私有仓库）+ `workflow` scope。
+   - 仅 workflow_dispatch 403 → 已自动改用 repository_dispatch，无需 Actions 读写。
+   - Actions 读 403（查看运行状态/日志需要）→ 在令牌里加 **Actions: Read**。
+4. 修改令牌后回到连接页重新粘贴并「连接并加载」，再重试即可。
 
 ---
 
