@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>WorkBuddy 中控</title>
+<meta name="description" content="WorkBuddy 自动签到中控：浏览器直连 GitHub REST API 的纯前端 PWA，可安装到手机桌面。">
+<meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="WB 中控">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <img class="brand-icon" src="icons/icon-192.png" alt="" width="28" height="28">
+      <span>WorkBuddy 中控</span>
+    </div>
+    <div class="top-actions">
+      <span id="topStatus" class="top-status">未连接</span>
+      <button id="btnRefresh" class="btn ghost small" type="button" hidden>刷新</button>
+      <button id="btnClearCred" class="btn ghost small" type="button">清除凭据</button>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- ============ 未连接：说明 + 连接表单 ============ -->
+  <section id="connectView" class="view">
+    <div class="hero card">
+      <h1>连接你的 WorkBuddy 自动签到仓库</h1>
+      <p>这是一个纯前端 PWA：所有操作在你的浏览器里直连 GitHub REST API，没有后台服务器、没有常驻进程。打开页面才占用内存，关闭即释放。</p>
+      <ul class="bullets">
+        <li>需要你自己的<strong>私有</strong> workbuddy-auto 仓库（含 pool.json、shards.json、.github/workflows/workbuddy.yml 等）。</li>
+        <li>令牌推荐使用 <strong>fine-grained PAT</strong>，仅授权这一个仓库：<strong>Contents 读写</strong>、<strong>Actions 读写</strong>；新建分片会写 .github/workflows/ 文件，还需要 <strong>Workflows 读写</strong>。</li>
+        <li>PAT 与仓库配置<strong>只保存在本机浏览器 localStorage</strong>，不会写入仓库、不会出现在提交、文件或日志里；可随时点右上角「清除凭据」。</li>
+        <li>本中控拒绝连接公开仓库：账号池里有 refresh_token，公开即泄露。</li>
+      </ul>
+    </div>
+
+    <form id="connectForm" class="card form" autocomplete="off" novalidate>
+      <h2>连接设置</h2>
+      <label for="inpPat">GitHub PAT（仅存本机）</label>
+      <input id="inpPat" name="pat" type="password" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="粘贴你的 GitHub 个人访问令牌">
+      <label for="inpRepo">仓库（owner/name）</label>
+      <input id="inpRepo" name="repo" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Hrism37/workbuddy-auto" value="Hrism37/workbuddy-auto">
+      <label for="inpBranch">分支</label>
+      <input id="inpBranch" name="branch" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="main" value="main">
+      <button id="btnConnect" class="btn primary block" type="submit">连接并加载</button>
+      <p id="connMsg" class="msg" role="status"></p>
+      <p class="hint">网络提示：GitHub REST API 支持浏览器跨域调用，无需代理。若提示网络失败，请检查手机网络或系统浏览器/WebView 是否能访问 api.github.com。</p>
+    </form>
+
+    <p class="foot-note">开源 MIT · 纯静态 PWA · 无后台进程 · 无追踪</p>
+  </section>
+
+  <!-- ============ 已连接：主界面 ============ -->
+  <section id="appView" class="view" hidden>
+
+    <div id="summary" class="summary"></div>
+    <p id="repoLine" class="repo-line"></p>
+
+    <!-- 账号 -->
+    <section class="section" aria-label="账号管理">
+      <div class="section-head">
+        <h2>账号</h2>
+        <span id="accountCount" class="count"></span>
+      </div>
+      <div id="accountList" class="list"></div>
+
+      <details id="addAccountBox" class="card form collapsible">
+        <summary>＋ 添加账号</summary>
+        <form id="addAccountForm" autocomplete="off" novalidate>
+          <label for="inpAccShard">所属分片</label>
+          <select id="inpAccShard"></select>
+          <label for="inpRt">refresh_token</label>
+          <textarea id="inpRt" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="粘贴 WorkBuddy 账号的 refresh_token。只会写入你的私有仓库账号池。"></textarea>
+          <label for="inpPhone">手机号（可选）</label>
+          <input id="inpPhone" name="phone" type="text" inputmode="numeric" autocomplete="off" maxlength="11" placeholder="11 位手机号；留空则自动生成内部标识">
+          <label for="inpLabel">备注（可选）</label>
+          <input id="inpLabel" name="label" type="text" maxlength="40" autocomplete="off" placeholder="例如：主号">
+          <button id="btnAddAccount" class="btn primary block" type="submit">保存到账号池</button>
+          <p class="hint">每分片最多 2 个账号（8 个账号 ≈ 4 个分片）。超限时请先新建分片，或把账号移到其它分片。提交信息只包含脱敏手机号，绝不包含令牌。</p>
+        </form>
+      </details>
+    </section>
+
+    <!-- 分片 -->
+    <section class="section" aria-label="分片管理">
+      <div class="section-head">
+        <h2>分片 / 服务器</h2>
+        <span id="shardCount" class="count"></span>
+      </div>
+      <div id="shardList" class="list"></div>
+
+      <details id="addShardBox" class="card form collapsible">
+        <summary>＋ 新建分片</summary>
+        <form id="addShardForm" autocomplete="off" novalidate>
+          <label for="inpShardName">分片标识（小写字母/数字/连字符，1–20 位）</label>
+          <input id="inpShardName" name="shard" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="20" placeholder="例如：s2">
+          <label for="inpShardLabel">显示名称（可选）</label>
+          <input id="inpShardLabel" name="shardLabel" type="text" autocomplete="off" maxlength="40" placeholder="例如：服务器 2">
+          <label for="inpShardRunner">运行器标签（逗号分隔）</label>
+          <input id="inpShardRunner" name="runner" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" value="ubuntu-latest" placeholder="ubuntu-latest 或 self-hosted, wb-s2">
+          <button id="btnAddShard" class="btn primary block" type="submit">创建分片</button>
+          <p class="hint">会生成 3 个文件：.github/workflows/workbuddy-shard-&lt;分片&gt;.yml、shards.json 登记项、pools/&lt;分片&gt;.json。自托管 runner 需已在对应机器安装并打上相同标签。</p>
+        </form>
+      </details>
+    </section>
+
+    <!-- 高级 / 安全 -->
+    <section class="section" aria-label="高级设置与安全说明">
+      <details class="card form collapsible">
+        <summary>高级设置</summary>
+        <label for="inpUpstreamRef">上游版本 upstream_ref</label>
+        <input id="inpUpstreamRef" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <p class="hint">触发签到时作为 upstream_ref 传给工作流，默认是上游 WorkBuddy-Daily 的锁定版本（v74）。修改只保存在本机浏览器；留空则使用工作流内置默认值。</p>
+      </details>
+
+      <details class="card collapsible">
+        <summary>安全说明</summary>
+        <p class="hint">① PAT 只存在本机浏览器的 localStorage，页面关闭后内存释放；换手机/清除浏览器数据后需要重新粘贴。<br>② 仓库中会保存 refresh_token：你的 workbuddy-auto 仓库必须保持私有，不要把 pool.json / pools/*.json 贴到 issue、聊天或截图里。<br>③ 请勿在公用设备/他人手机上使用；用完后点「清除凭据」。<br>④ 本应用没有服务端，不收集、不上传任何数据；它只以你的 PAT 身份直接调用 GitHub API。<br>⑤ 本应用不使用后台同步、周期同步、推送订阅或任何常驻后台活动；Service Worker 只缓存页面外壳以便离线打开。</p>
+      </details>
+    </section>
+
+    <footer class="foot-note">WorkBuddy 中控 · MIT License · PWA 外壳可离线，数据需联网直连 GitHub</footer>
+  </section>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<noscript>
+  <p class="noscript">需要启用 JavaScript 才能使用 WorkBuddy 中控。</p>
+</noscript>
+
+<script src="js/api.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
