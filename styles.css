@@ -661,3 +661,16 @@ textarea:disabled {
 }
 
 #advBox .hint { margin-top: 8px; }
+
+/* ---------- 增量：连接自检、必需文件检查与仓库选择（v4） ---------- */
+.repo-pick { margin-top: 8px; }
+
+#connDiagBody .msg,
+#fileCheckBody .msg {
+  margin-top: 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+#connDiagBody .msg:first-child,
+#fileCheckBody .msg:first-child { margin-top: 0; }
