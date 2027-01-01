@@ -1,11 +1,12 @@
 # WorkBuddy 中控（WorkBuddy Console）
 
-一个开源的 **可安装 PWA 中控面板**，用来管理你自己的私有 `workbuddy-auto` 仓库里的 WorkBuddy 自动签到：账号池、分片（多台服务器/运行器）、触发签到、查看最近运行状态。
+一个开源的 **可安装 PWA 中控面板**，用来管理你自己的私有 `workbuddy-auto` 仓库里的 WorkBuddy 自动签到：手机号 + 验证码两步添加账号、账号池管理、分片（服务器）管理、触发签到。
 
 - **纯前端**：vanilla JavaScript，无框架、无构建步骤、无后台常驻进程。
-- **浏览器直连 GitHub**：所有读写通过 GitHub REST API 完成，不经过任何第三方服务器。
+- **浏览器直连 GitHub**：账号池、分片、workflow 的读写全部通过 GitHub REST API 完成，不经过任何第三方服务器。
 - **按需占用**：打开网页或安装到桌面才占用内存，关闭页面即释放；Service Worker 只缓存页面外壳，**不使用**后台同步（background sync）、周期同步（periodic sync）或推送订阅（push）。
-- **移动端友好**：响应式布局、大按钮、中文界面，适合在手机上操作。
+- **移动端友好**：单列布局、大按钮、中文界面，适合在手机上操作。
+- **极简界面**：① 添加账号 ② 账号列表 ③ 分片 / 服务器 ④ 立即运行；高级功能（粘贴令牌导入、upstream_ref、安全说明）默认折叠。
 
 在线地址（GitHub Pages）：<https://hrism37.github.io/workbuddy-console/>
 
@@ -18,17 +19,35 @@
 | 模块 | 说明 |
 | --- | --- |
 | 连接 | 粘贴自己的 GitHub PAT（fine-grained）+ 仓库 `owner/name`（默认 `Hrism37/workbuddy-auto`）+ 分支（默认 `main`）。连接时校验仓库可访问且为**私有**。 |
-| 账号管理 | 列出账号（手机号脱敏 `前3****后4`）、模式、所属分片、启用开关、今日已签徽章；添加账号（粘贴 `refresh_token`，可选手机号/备注，写入 `pool.json`）；删除；切换模式（安全 `standard` / 高收益 `full`）；启用/停用；移动到其它分片（客户端校验每分片 ≤ 2，超限会提示新建分片）。 |
-| 分片 / 服务器 | 列出分片（含账号数、容量 2、运行器、最近运行）；新建分片（写 `shards.json` + `pools/<name>.json` + `.github/workflows/workbuddy-shard-<name>.yml`）；改名（显示名称）、启用/停用、删除；编辑运行器标签（`ubuntu-latest` 或 `self-hosted, <标签>`）。 |
-| 触发签到 | 对某分片 dispatch 对应 workflow（`inputs: shard / runner(JSON 数组字符串) / force / upstream_ref`），`force` 开关=强制全部；显示最近一次 run 的状态、结论和日志链接。 |
-| 数据读写 | GitHub Contents API：GET 取 base64 内容与 sha，PUT 带 sha 更新（UTF-8 base64）；写冲突（409/422）时自动重新读取并重试一次；所有提交信息使用中文 `chore:` / `feat:` 前缀。 |
+| 添加账号 | 两步极简：填手机号、选分片（显示 `当前数/2`）、可选备注 →「获取验证码」→ 输入短信验证码 →「添加账号」。登录在私有仓库的 GitHub Actions 里完成，成功后账号出现在列表。 |
+| 账号列表 | 脱敏手机号（`前3****后4`）、今日已签徽章、模式切换（安全 / 高收益）、启用开关、移动分片、删除。 |
+| 分片 / 服务器 | 列出分片（账号数/2、运行器）；新建分片（写 `shards.json` + `pools/<name>.json` + `.github/workflows/workbuddy-shard-<name>.yml`）；改名（显示名称）、启用/停用、删除；编辑运行器标签（`ubuntu-latest` 或 `self-hosted, <标签>`）。 |
+| 立即运行 | 选择分片 + 可选「强制全部」→ dispatch 对应 workflow（`force` / `upstream_ref`，默认分片另传 `shard` / `runner`）。 |
+| 高级 | 默认折叠的「粘贴令牌导入」：支持 `手机号:refresh_token` 或 `手机号:access_token:refresh_token` 逐行批量导入；`upstream_ref` 设置；安全说明。 |
+| 数据读写 | GitHub Contents API：GET 取 base64 内容与 sha，PUT 带 sha 更新（UTF-8 base64）；写冲突（409/422）时自动重新读取并重试一次；所有提交信息使用中文 `chore:` / `feat:` 前缀，且只含脱敏手机号。 |
 
 ### 模式说明
 
-- **安全**（`standard`）：标准安全任务集，较稳妥。
+- **安全**（`standard`）：标准安全任务集，较稳妥（新账号默认）。
 - **高收益**（`full`）：全部任务、拿满积分，收益高但风险相对更高。
 
 （本期只实现这两种模式。）
+
+---
+
+## 短信登录为什么要走 GitHub Actions
+
+浏览器**不能**直连 WorkBuddy 登录接口：`https://www.workbuddy.cn/v2/plugin/login/send-sms` 的 CORS 预检（OPTIONS）返回 404 且没有 `Access-Control-Allow-Origin`，带 Origin 的 POST 响应也没有该响应头。纯静态 PWA 无法读取响应，所以登录由**你私有仓库里的一个一次性 GitHub Actions 工作流**完成，中控只负责 dispatch 它。
+
+- 你的私有仓库需要有两个文件（模板见 [`examples/private-repo/`](./examples/private-repo/)，复制到仓库根目录与 `.github/workflows/` 即可）：
+  - `login_action.py` —— 只用 Python 标准库；`ACTION=send` 调发送验证码接口，`ACTION=login` 用验证码换 `refresh_token/access_token` 并写入目标分片账号池后提交推送（按最新 main 重试，防止与签到任务冲突）。
+  - `.github/workflows/workbuddy-login.yml` —— `workflow_dispatch` 输入：`action`、`phone`、`sms_code`、`shard`、`label`；`permissions: contents: write`。
+- 每次添加 / 重新登录约消耗 **2 次 dispatch**（发送验证码约 1 分钟 + 换令牌并写账号池约 1 分钟），仅登录时发生。
+- 短信验证码 **5 分钟内有效**，足够工作流排队+执行；中控会轮询该工作流最近运行（约 5 秒一次，最多约 3 分钟）显示排队/运行中/成功/失败。
+- `login_action.py` 的输出只显示脱敏手机号，`refresh_token` / `access_token` 只写入账号池文件，**不进入 workflow 输入或日志**。
+- `sms_code` 是 5 分钟短命验证码，会出现在**私有仓库**的 run 元数据与步骤 env 中（GitHub Actions 的平台行为）；因此仓库必须保持私有，且验证码用过即废。
+- 若手机号已在其它分片，`login` 会把它移入目标分片并保留原模式/启用状态，同时保留跨分片容量校验（每分片 ≤ 2）。
+- 也可以在 Actions 页手动运行「WorkBuddy 短信登录（中控触发）」：先 `action=send`，再 `action=login` 并填验证码。
 
 ---
 
@@ -36,19 +55,20 @@
 
 1. 准备一个你自己的**私有**仓库，结构与 `Hrism37/workbuddy-auto` 一致，至少包含：
    - `pool.json`（账号池）
-   - `shards.json`（分片登记表，可以不存在，缺失时按只有一个 `default` 分片处理）
-   - `.github/workflows/workbuddy.yml`（主工作流）
+   - `shards.json`（分片登记表；缺失时按只有一个 `default` 分片处理）
+   - `.github/workflows/workbuddy.yml`（主签到工作流）
+   - `login_action.py` 与 `.github/workflows/workbuddy-login.yml`（短信登录，模板见 [`examples/private-repo/`](./examples/private-repo/)）
 2. 创建一个 **fine-grained Personal Access Token**：
    - Repository access：仅选择你的 `workbuddy-auto` 仓库。
    - Repository permissions：
      - **Contents: Read and write**（读写账号池、分片表、工作流文件）
      - **Actions: Read and write**（列出运行、触发 `workflow_dispatch`）
-     - **Workflows: Read and write**（新建分片会写入 `.github/workflows/` 下的文件；GitHub 要求此权限才能提交工作流文件）
+     - **Workflows: Read and write**（新建/修改 `.github/workflows/` 下的文件需要）
    - 有效期按需设置，建议较短（如 30 天），并定期轮换。
 3. 用手机或电脑浏览器打开 <https://hrism37.github.io/workbuddy-console/>，粘贴 PAT 和仓库名，点击「连接并加载」。
 4. 想当 App 用：浏览器菜单里选「安装应用 / 添加到主屏幕」。之后可以离线打开页面外壳（数据读写仍需联网）。
 
-> 网络说明：GitHub REST API 支持浏览器跨域调用（CORS），本应用在浏览器内直接请求 `api.github.com`。若网络环境无法访问 GitHub，面板会提示网络错误；此时需要换网络或使用能访问 GitHub 的浏览器环境，而不是靠本应用绕过。
+> 网络说明：GitHub REST API 支持浏览器跨域调用（CORS），本应用在浏览器内直接请求 `api.github.com`。若网络环境无法访问 GitHub，面板会提示网络错误；此时需要换网络或使用能访问 GitHub 的浏览器环境。
 
 ---
 
@@ -58,7 +78,8 @@
 - 右上角「**清除凭据**」会立刻删除本机保存的 PAT 与仓库配置。换手机或清除浏览器数据后需要重新粘贴。
 - 本应用**拒绝连接公开仓库**：账号池里有 `refresh_token`，一旦公开就是泄露。请保持 `workbuddy-auto` 仓库为私有。
 - 不要把 `pool.json`、`pools/*.json`、`last-run*.json` 的内容贴到 issue、聊天、截图或任何公开位置。
-- 本仓库公开代码中**不包含任何秘密**：没有 PAT、refresh_token、access_token、真实手机号或真实账号池数据；示例与占位符都是明显的假值。
+- 本仓库公开代码中**不包含任何秘密**：没有 PAT、refresh_token、access_token、真实手机号或真实账号池数据；示例与占位符（如 `13800000000`）都是明显的假值。
+- 短信验证码只出现在你私有仓库的 Actions 输入/运行记录中（5 分钟短命），登录脚本日志与中控界面只展示脱敏手机号；`refresh_token` 只写入账号池文件。
 - 本应用没有服务端，不收集、不上传任何数据；它只以你的 PAT 身份直接调用 GitHub API。
 - 不在 `localStorage` 之外持久化任何内容。Service Worker 不缓存 API 响应，也不做后台同步/推送。
 - `.gitignore` 已忽略本地的 `pool.json`、`pools/`、`last-run.json`、`last-runs/`、`data/`、`*.token` 等敏感文件；如果不小心在本地 clone 出这些文件，不会被误提交。
@@ -120,11 +141,6 @@
 - 分片名：小写字母/数字/连字符，1–20 位，`default` 为保留名。
 - 非默认分片的工作流文件由本应用按模板生成，只定义了 `force` 和 `upstream_ref` 两个 `workflow_dispatch` 输入，因此对非默认分片 dispatch 时只发送这两个输入。
 
-### 最近运行状态
-
-- `GET /repos/{owner}/{repo}/actions/workflows/{workflow}/runs?per_page=1` 用于显示最近一次运行的**状态**（queued / in_progress / completed）、**结论**（success / failure / cancelled …）与**日志链接**。
-- 分片池旁的最后运行摘要来自仓库内的 `last-run.json` / `last-runs/<name>.json`（若存在）。
-
 ---
 
 ## 本地开发与自检
@@ -135,6 +151,7 @@
 node --check js/api.js
 node --check js/app.js
 node --check sw.js
+grep -RniE 'background sync|periodicSync|pushManager|showNotification' js/ sw.js   # 应无命中
 ```
 
 敏感信息扫描（应无真实凭据/手机号命中）：
@@ -143,7 +160,7 @@ node --check sw.js
 grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 ```
 
-> 注意：项目源码中的手机号校验正则写作 `1[3-9]\d{9}`，不会命中上述 grep 模式；README 示例中不含任何真实手机号。
+> 注意：项目源码中的手机号校验正则写作 `1[3-9]\d{9}`，不会命中上述 grep 模式；README 与示例中的 `13800000000` 是占位假值。
 
 部署：推送到 `main` 分支会触发 `.github/workflows/deploy-pages.yml`，通过 GitHub Pages 发布静态站点；也可以在 Actions 页手动 `workflow_dispatch`。
 
@@ -155,9 +172,11 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 - **仅浏览器直连 GitHub**：需要浏览器能访问 `api.github.com`；不提供代理或代理配置。
 - **没有服务端调度**：签到的定时执行仍由你仓库里已有的 GitHub Actions 工作流负责，本应用只负责管理数据与手动触发。
+- **短信登录依赖私有仓库工作流**：浏览器无法直接调 WorkBuddy 登录接口（无 CORS），所以每个账号的「获取验证码 + 添加」各触发一次 Actions，单次约 1–3 分钟；离线或 Actions 不可用时无法添加账号。失败时界面会给出工作流失败原因与运行详情链接；更具体的原因（验证码过期 / 分片已满等）请点开运行日志查看。
 - **PAT 不能自动续期**：过期后需要重新生成并粘贴。
 - **改分片名为显示名称**：分片标识（决定工作流/池/记录文件路径）创建后不可改，避免破坏仓库内路径；显示名称与启用/停用、运行器标签可改。
 - **默认分片运行器**：编辑默认分片运行器只影响手动 dispatch 时的 `runner` 输入；`workbuddy.yml` 中 `schedule` 触发的运行仍使用工作流里的固定 `runs-on`。如需独立运行器，请新建分片。
+- **极简界面不展示最近运行状态**：运行结果请在 GitHub Actions 页面查看；本应用只在触发时确认「已触发」。
 - `force=true` 会强制所有账号立即签到，可能产生额外调用/积分消耗，请谨慎使用。
 
 ---
