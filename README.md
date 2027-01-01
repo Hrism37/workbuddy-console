@@ -46,7 +46,7 @@
 - 短信验证码 **5 分钟内有效**，足够工作流排队+执行；中控会轮询该工作流最近运行（约 5 秒一次，最多约 3 分钟）显示排队/运行中/成功/失败。
 - `login_action.py` 的输出只显示脱敏手机号，`refresh_token` / `access_token` 只写入账号池文件，**不进入 workflow 输入或日志**。
 - `sms_code` 是 5 分钟短命验证码，会出现在**私有仓库**的 run 元数据与步骤 env 中（GitHub Actions 的平台行为）；因此仓库必须保持私有，且验证码用过即废。
-- 若手机号已在其它分片，`login` 会把它移入目标分片并保留原模式/启用状态，同时保留跨分片容量校验（每分片 ≤ 2）。
+- 若手机号已在其它分片，`login` 会把它移入目标分片并保留原模式/启用状态，同时保留跨分片容量校验（每分片 ≤ 4）。
 - 发送/登录失败时，中控会读取失败 job 的日志（`GET actions/runs/{id}/jobs` → `GET actions/jobs/{id}/logs`），**只提取并显示关键那一行**（如「验证码发送失败：发送太频繁，请稍后再试」），不会展示整段日志。
 - 「获取验证码」发送成功后按钮冷却 60 秒并显示倒计时，避免连续点击触发 WorkBuddy 官方限流；若失败原因含「发送太频繁」，界面会明确提示「上一次其实已经发送成功，请先看短信；等 1–2 分钟再试，只点一次」。
 - 即使发送失败，验证码输入框和「添加账号」按钮仍然可用：上一次发送可能其实已成功，用户可直接填写已收到的验证码提交（提交时若手机号与最近一次发送的不一致会要求重新获取）。
@@ -141,7 +141,7 @@
 
 ### 分片约束
 
-- 每分片最多 **2** 个账号；建议总数不超过 8 个账号（约 4 个分片）。
+- 每分片最多 **4** 个账号；建议总数不超过 8 个账号（约 2 个分片）。
 - 分片名：小写字母/数字/连字符，1–20 位，`default` 为保留名。
 - 非默认分片的工作流文件由本应用按模板生成，只定义了 `force` 和 `upstream_ref` 两个 `workflow_dispatch` 输入，因此对非默认分片 dispatch 时只发送这两个输入。
 
@@ -172,11 +172,11 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 ### 每次部署必须 bump 版本（缓存维护）
 
-GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v6`）：
+GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v7`）：
 
-1. `sw.js`：`var CACHE = 'wbc-shell-v6'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
-2. `index.html`：`<html data-build="v6">`、`styles.css?v=6`、`js/api.js?v=6`、`js/app.js?v=6` 以及页脚小字 `build v6` 同步更新；
-3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v6`。
+1. `sw.js`：`var CACHE = 'wbc-shell-v7'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
+2. `index.html`：`<html data-build="v7">`、`styles.css?v=7`、`js/api.js?v=7`、`js/app.js?v=7` 以及页脚小字 `build v7` 同步更新；
+3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v7`。
 
 `sw.js` 的导航与静态资源都采用 **network-first**（`fetch(..., {cache:'no-store'})` 绕过 HTTP 缓存，成功后写回新缓存，离线时回退缓存），所以只要 HTML 与资源 URL 的版本号变了，旧缓存会自动失效并被清理。用户侧若仍看到旧界面，做一次**强制刷新**（下拉刷新/清除该站点数据）或**无痕窗口**打开验证即可。
 
