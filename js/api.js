@@ -586,6 +586,17 @@
     return runs[0] || null;
   };
 
+  /** 列出某个工作流最近的若干次运行（GET actions/workflows/{file}/runs） */
+  GhClient.prototype.listRuns = async function (workflowFile, perPage) {
+    var wf = encodeURIComponent(workflowFile);
+    var n = Math.max(1, Math.min(30, perPage || 5));
+    var data = await this.request(
+      'GET',
+      this._url('/actions/workflows/' + wf + '/runs?per_page=' + n)
+    );
+    return data && Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  };
+
   /**
    * 构造 workflow_dispatch 的 inputs。
    * - 默认分片：workbuddy.yml 定义了 shard / runner / force / upstream_ref，全部传入；
