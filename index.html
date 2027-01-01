@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-build="v3">
+<html lang="zh-CN" data-build="v4">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -14,7 +14,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=3">
+<link rel="stylesheet" href="styles.css?v=4">
 </head>
 <body>
 
@@ -51,16 +51,23 @@
       <h2>连接设置</h2>
       <label for="inpPat">GitHub PAT（仅存本机）</label>
       <input id="inpPat" name="pat" type="password" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="粘贴你的 GitHub 个人访问令牌">
-      <label for="inpRepo">仓库（owner/name）</label>
-      <input id="inpRepo" name="repo" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Hrism37/workbuddy-auto" value="Hrism37/workbuddy-auto">
-      <label for="inpBranch">分支</label>
-      <input id="inpBranch" name="branch" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="main" value="main">
+      <label for="inpRepo">仓库（owner/name 或 GitHub 链接）</label>
+      <input id="inpRepo" name="repo" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Hrism37/workbuddy-auto 或 https://github.com/owner/repo" value="Hrism37/workbuddy-auto">
+      <div id="repoPickWrap" class="repo-pick" hidden>
+        <select id="selMyRepo" aria-label="从令牌可见仓库选择"></select>
+      </div>
+      <label for="inpBranch">分支（留空 = 默认分支，大小写填错会自动纠正）</label>
+      <input id="inpBranch" name="branch" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="留空即用默认分支">
       <button id="btnConnect" class="btn primary block" type="submit">连接并加载</button>
       <p id="connMsg" class="msg" role="status"></p>
+      <details id="connDiag" class="collapsible" hidden>
+        <summary>连接自检</summary>
+        <div id="connDiagBody"></div>
+      </details>
       <p class="hint">GitHub REST API 支持浏览器直接调用；若提示网络失败，请检查手机网络。</p>
     </form>
 
-    <p class="foot-note">build v3 · 开源 MIT · 纯静态 PWA · 无后台进程 · 无追踪</p>
+    <p class="foot-note">build v4 · 开源 MIT · 纯静态 PWA · 无后台进程 · 无追踪</p>
   </section>
 
   <!-- ============ 已连接：主界面 ============ -->
@@ -68,6 +75,11 @@
 
     <div id="summary" class="summary"></div>
     <p id="repoLine" class="repo-line"></p>
+    <p id="connNotice" class="msg warn" hidden></p>
+    <details id="fileCheckBox" class="card form collapsible" hidden>
+      <summary>必需文件检查 <span id="fileCheckSummary"></span></summary>
+      <div id="fileCheckBody"></div>
+    </details>
 
     <!-- ① 添加账号：手机号 + 验证码 -->
     <section class="section" aria-label="添加账号">
@@ -163,7 +175,7 @@
       </details>
     </section>
 
-    <footer class="foot-note">WorkBuddy 中控 · build v3 · MIT License · PWA 外壳可离线，数据需联网直连 GitHub</footer>
+    <footer class="foot-note">WorkBuddy 中控 · build v4 · MIT License · PWA 外壳可离线，数据需联网直连 GitHub</footer>
   </section>
 </main>
 
@@ -173,7 +185,7 @@
   <p class="noscript">需要启用 JavaScript 才能使用 WorkBuddy 中控。</p>
 </noscript>
 
-<script src="js/api.js?v=3"></script>
-<script src="js/app.js?v=3"></script>
+<script src="js/api.js?v=4"></script>
+<script src="js/app.js?v=4"></script>
 </body>
 </html>
