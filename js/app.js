@@ -3,6 +3,9 @@
  * 所有数据操作用户自己的私有仓库，通过 GitHub REST API 直连完成。
  * PAT 与连接配置只存本机 localStorage（键 wbc.pat.v1 / wbc.cfg.v1），
  * 绝不写入仓库、不拼进 URL、不打印到控制台。
+ *
+ * 账号登录（短信验证码）不走浏览器直连 WorkBuddy 接口（对方无 CORS 头），
+ * 而是 dispatch 私有仓库的 .github/workflows/workbuddy-login.yml，由 Actions 执行。
  */
 (function () {
   'use strict';
@@ -11,6 +14,12 @@
   var LS_CFG = 'wbc.cfg.v1';
   var LS_PAT = 'wbc.pat.v1';
   var MAX_PER_SHARD = WB.DEFAULTS.maxAccountsPerShard;
+  var LOGIN_WORKFLOW = 'workbuddy-login.yml';
+  var LOGIN_WORKFLOW_PATH = '.github/workflows/' + LOGIN_WORKFLOW;
+  var POLL_INTERVAL = 5000;
+  var POLL_LIMIT = 180000;
+  // 账号卡片的 data-key 用临时句柄（不把真实手机号写进 DOM）
+  var keyHandles = {};
 
   /* ------------------------------------------------------------------ *
    * 状态
@@ -32,11 +41,11 @@
     pools: {},
     poolErrors: {},
     poolMissing: {},
-    runs: {},
-    lastRuns: {},
-    force: {},
     today: WB.beijingToday(),
-    connError: ''
+    connError: '',
+    sms: { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '', msgType: '', runUrl: '' },
+    runMsg: '',
+    runMsgType: ''
   };
 
   /* ------------------------------------------------------------------ *
@@ -52,6 +61,10 @@
 
   function pad2(n) {
     return String(n).padStart(2, '0');
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
   function errText(e) {
@@ -129,6 +142,10 @@
     } catch (e) { /* 忽略存储失败 */ }
   }
 
+  function clearSmsState() {
+    state.sms = { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '', msgType: '', runUrl: '' };
+  }
+
   function clearCreds(askConfirm) {
     if (askConfirm) {
       if (!confirm('将清除本机浏览器中保存的 PAT 与连接配置并断开连接；仓库里的文件不受影响。确认清除？')) return;
@@ -143,10 +160,10 @@
     state.pools = {};
     state.poolErrors = {};
     state.poolMissing = {};
-    state.runs = {};
-    state.lastRuns = {};
-    state.force = {};
     state.connError = '';
+    state.runMsg = '';
+    state.runMsgType = '';
+    clearSmsState();
     var patInput = $('inpPat');
     if (patInput) patInput.value = '';
     render();
@@ -223,7 +240,8 @@
 
   async function reloadAll() {
     if (!state.client) return;
-    var regFile = await state.client.getFile('shards.json');
+    var client = state.client;
+    var regFile = await client.getFile('shards.json');
     var reg = WB.normalizeShards(null);
     if (regFile.exists) {
       var parsed = null;
@@ -234,25 +252,23 @@
       }
       reg = WB.normalizeShards(parsed);
     }
+    if (state.client !== client) return;
     state.shards = reg;
     state.pools = {};
     state.poolErrors = {};
     state.poolMissing = {};
-    state.runs = {};
-    state.lastRuns = {};
     var shards = WB.shardList(reg);
     await Promise.all(shards.map(function (sh) {
-      return loadShardData(sh);
+      return loadShardData(sh, client);
     }));
   }
 
-  async function loadShardData(sh) {
-    var client = state.client;
+  async function loadShardData(sh, client) {
     var name = sh.name;
     var poolRel = WB.poolRel(sh);
-    var lastRel = WB.lastRunRel(sh);
-
-    var poolTask = client.getFile(poolRel).then(function (file) {
+    try {
+      var file = await client.getFile(poolRel);
+      if (state.client !== client) return;
       if (!file.exists) {
         state.pools[name] = WB.normalizePool(null);
         state.poolMissing[name] = true;
@@ -267,35 +283,10 @@
       }
       state.pools[name] = WB.normalizePool(json);
       state.poolMissing[name] = false;
-    }).catch(function (e) {
+    } catch (e) {
+      if (state.client !== client) return;
       state.pools[name] = WB.normalizePool(null);
       state.poolErrors[name] = errText(e);
-    });
-
-    var lastTask = client.getFile(lastRel).then(function (file) {
-      if (!file.exists) { state.lastRuns[name] = null; return; }
-      try { state.lastRuns[name] = JSON.parse(file.text); } catch (e) { state.lastRuns[name] = null; }
-    }).catch(function () {
-      state.lastRuns[name] = null;
-    });
-
-    var runTask = client.latestRun(WB.workflowOf(sh)).then(function (run) {
-      state.runs[name] = { run: run, error: '' };
-    }).catch(function (e) {
-      state.runs[name] = { run: null, error: errText(e) };
-    });
-
-    await Promise.all([poolTask, lastTask, runTask]);
-  }
-
-  async function refreshRunFor(name) {
-    var sh = state.shards && state.shards.shards ? state.shards.shards[name] : null;
-    if (!sh || !state.client) return;
-    try {
-      var run = await state.client.latestRun(WB.workflowOf(sh));
-      state.runs[name] = { run: run, error: '' };
-    } catch (e) {
-      state.runs[name] = { run: null, error: errText(e) };
     }
   }
 
@@ -367,7 +358,7 @@
       var sh = requireShard(shardName);
       var pool = state.pools[shardName] || WB.normalizePool(null);
       var acc = pool.accounts[key];
-      var tag = acc ? WB.accountTag(key, acc) : key;
+      var tag = acc ? WB.accountTag(key, acc) : WB.maskPhone(key);
       if (!confirm('确认从分片「' + (sh.label || shardName) + '」删除账号 ' + tag + '？此操作会立即写入仓库账号池。')) return;
       var res = await state.client.updateJsonFile(
         WB.poolRel(sh),
@@ -397,31 +388,26 @@
 
       // 1) 先写入目标分片：容量与重复校验在 mutate 里基于最新远端内容完成
       var moved = Object.assign({}, acc, { shard: toName });
-      var targetRes;
-      try {
-        targetRes = await state.client.updateJsonFile(
-          WB.poolRel(to),
-          'feat: 移动账号 ' + tag + ' 从分片 ' + fromName + ' 到分片 ' + toName,
-          function (base) {
-            var p = WB.normalizePool(base);
-            if (p.accounts[key]) throw new Error('目标分片 ' + toName + ' 已有同一账号标识，无法移动');
-            var count = Object.keys(p.accounts).length;
-            if (count >= MAX_PER_SHARD) {
-              throw new Error(
-                '目标分片 ' + toName + ' 已有 ' + count + ' 个账号（每分片最多 ' + MAX_PER_SHARD +
-                ' 个）。请先新建分片，或移动/删除该分片里的账号'
-              );
-            }
-            var copy = Object.assign({}, moved, { updated: WB.beijingNow() });
-            p.accounts[key] = copy;
-            p.updated = WB.beijingNow();
-            return { value: p };
+      var targetRes = await state.client.updateJsonFile(
+        WB.poolRel(to),
+        'feat: 移动账号 ' + tag + ' 从分片 ' + fromName + ' 到分片 ' + toName,
+        function (base) {
+          var p = WB.normalizePool(base);
+          if (p.accounts[key]) throw new Error('目标分片 ' + toName + ' 已有同一账号标识，无法移动');
+          var count = Object.keys(p.accounts).length;
+          if (count >= MAX_PER_SHARD) {
+            throw new Error(
+              '目标分片 ' + toName + ' 已有 ' + count + ' 个账号（每分片最多 ' + MAX_PER_SHARD +
+              ' 个）。请先新建分片，或移动/删除该分片里的账号'
+            );
           }
-        );
-        state.pools[toName] = WB.normalizePool(targetRes.value);
-      } catch (e) {
-        throw e;
-      }
+          var copy = Object.assign({}, moved, { updated: WB.beijingNow() });
+          p.accounts[key] = copy;
+          p.updated = WB.beijingNow();
+          return { value: p };
+        }
+      );
+      state.pools[toName] = WB.normalizePool(targetRes.value);
 
       // 2) 再从源分片移除；失败则尽力回滚目标分片
       try {
@@ -463,90 +449,333 @@
     });
   }
 
-  function addAccount() {
+  /* ------------------------------------------------------------------ *
+   * 短信登录：通过私有仓库 workbuddy-login.yml 完成（Actions 执行，无 CORS 问题）
+   * ------------------------------------------------------------------ */
+  function loginProgressText(run) {
+    if (!run) return '正在触发 GitHub Actions（短信登录）…';
+    var st = String(run.status || '');
+    if (st === 'queued' || st === 'waiting' || st === 'pending' || st === 'requested') {
+      return 'GitHub Actions 排队中（通常 1 分钟内开始）…';
+    }
+    if (st === 'in_progress') return 'GitHub Actions 运行中（约 1 分钟）…';
+    return '正在读取 GitHub Actions 结果…';
+  }
+
+  function runFailText(run) {
+    var st = String(run && run.status || '');
+    var c = String(run && run.conclusion || '');
+    if (st === 'completed' && c === 'failure') return '工作流执行失败';
+    if (c === 'cancelled') return '工作流被取消';
+    if (c === 'timed_out') return '工作流超时';
+    if (c === 'skipped') return '工作流被跳过';
+    if (c === 'startup_failure') return '工作流启动失败';
+    return 'GitHub Actions 未完成（' + (c || st || '未知') + '）';
+  }
+
+  function pollLoginRun(inputs, onProgress) {
+    return (async function () {
+      var client = state.client;
+      if (!client) throw new Error('连接已断开，请重新连接');
+      var wfFile = await client.getFile(LOGIN_WORKFLOW_PATH);
+      if (!wfFile.exists) {
+        throw new Error(
+          '私有仓库缺少 ' + LOGIN_WORKFLOW_PATH + '。请先把短信登录工作流加入 workbuddy-auto 仓库（见 README「短信登录」），再试'
+        );
+      }
+      var prevId = null;
+      try {
+        var prev = await client.latestRun(LOGIN_WORKFLOW);
+        prevId = prev ? prev.id : null;
+      } catch (e) { /* 只用于区分新旧运行，失败不影响触发 */ }
+      var startedAt = Date.now();
+      onProgress(null);
+      await client.dispatchWorkflow(LOGIN_WORKFLOW, inputs);
+      var deadline = startedAt + POLL_LIMIT;
+      var found = null;
+      while (Date.now() < deadline) {
+        await sleep(POLL_INTERVAL);
+        if (state.client !== client) throw new Error('连接已断开，请重新连接后查看结果');
+        var list = null;
+        try {
+          list = await client.listRuns(LOGIN_WORKFLOW, 8);
+        } catch (e) {
+          list = null;
+        }
+        if (list) {
+          for (var i = 0; i < list.length; i++) {
+            var r = list[i];
+            if (!r || r.id === prevId) continue;
+            var created = Date.parse(r.created_at || '') || 0;
+            if (created >= startedAt - 120000) { found = r; break; }
+          }
+          if (found && found.status === 'completed') return found;
+          onProgress(found);
+        }
+      }
+      var err = new Error('等待 GitHub Actions 结果超时');
+      err.timeout = true;
+      err.run = found;
+      throw err;
+    })();
+  }
+
+  function smsFail(msg, type, runUrl) {
+    state.sms.stage = 'failed';
+    state.sms.sent = false;
+    state.sms.msg = msg;
+    state.sms.msgType = type || 'bad';
+    state.sms.runUrl = runUrl || '';
+    renderSms();
+  }
+
+  function sendSmsCode() {
     return withBusy(async function () {
-      var rt = $('inpRt').value.trim();
       var phone = $('inpPhone').value.trim();
-      var label = $('inpLabel').value.trim().slice(0, 40);
       var shardName = $('inpAccShard').value || 'default';
+      var label = $('inpLabel').value.trim().slice(0, 40);
+      var sms = state.sms;
 
-      if (!rt) throw new Error('请粘贴 refresh_token');
-      if (/\s/.test(rt)) throw new Error('refresh_token 中不应包含空白字符；请重新复制完整令牌');
-      if (rt.length < 16) throw new Error('refresh_token 长度异常，请确认复制完整');
-      if (phone && !WB.isPhone(phone)) {
-        throw new Error('手机号格式不正确：需为 11 位手机号；不填请留空');
+      if (!WB.isPhone(phone)) return smsFail('请输入正确的 11 位手机号');
+      var sh = state.shards.shards[shardName];
+      if (!sh) return smsFail('分片不存在：' + shardName + '，请先新建分片');
+      if (sh.enabled === false) return smsFail('分片 ' + shardName + ' 已停用，请先启用或换一个分片');
+      var target = state.pools[shardName] || WB.normalizePool(null);
+      if (!target.accounts[phone] && WB.poolCount(target) >= MAX_PER_SHARD) {
+        return smsFail('分片 ' + shardName + ' 已满（' + MAX_PER_SHARD + '/' + MAX_PER_SHARD + '）。请新建分片，或把账号移到其它分片');
       }
+
+      sms.stage = 'sending';
+      sms.sent = false;
+      sms.phone = phone;
+      sms.shard = shardName;
+      sms.label = label;
+      sms.msg = '正在触发 GitHub Actions（发送验证码）…';
+      sms.msgType = '';
+      sms.runUrl = '';
+      renderSms();
+
+      var run;
+      try {
+        run = await pollLoginRun(
+          { action: 'send', phone: phone, shard: shardName, label: label },
+          function (r) {
+            sms.msg = loginProgressText(r);
+            renderSms();
+          }
+        );
+      } catch (e) {
+        if (e && e.timeout) {
+          sms.stage = 'sent';
+          sms.sent = true;
+          sms.msg = '等待结果超时。若手机已收到验证码，可直接输入验证码并点「添加账号」；否则请稍后重试。';
+          sms.msgType = 'warn';
+          sms.runUrl = e.run && e.run.html_url ? e.run.html_url : '';
+          renderSms();
+          return;
+        }
+        smsFail('发送验证码失败：' + errText(e));
+        return;
+      }
+
+      if (run.conclusion === 'success') {
+        sms.stage = 'sent';
+        sms.sent = true;
+        sms.msg = '验证码已发送（5 分钟内有效），请输入短信验证码。';
+        sms.msgType = 'ok';
+        sms.runUrl = '';
+        renderSms();
+        var codeEl = $('inpCode');
+        if (codeEl) codeEl.focus();
+      } else {
+        smsFail(
+          '发送验证码失败：' + runFailText(run) + '。常见原因：发送太频繁、手机号不可用，或登录工作流未正确配置。',
+          'bad',
+          run.html_url || ''
+        );
+      }
+    });
+  }
+
+  function loginWithSms() {
+    return withBusy(async function () {
+      var phone = $('inpPhone').value.trim();
+      var code = $('inpCode').value.trim();
+      var shardName = $('inpAccShard').value || 'default';
+      var label = $('inpLabel').value.trim().slice(0, 40);
+      var sms = state.sms;
+
+      if (!WB.isPhone(phone)) return smsFail('请输入正确的 11 位手机号');
+      if (!/^\d{4,8}$/.test(code)) return smsFail('请输入 4–8 位数字验证码');
+      if (!sms.sent || sms.phone !== phone) return smsFail('请先点「获取验证码」，收到短信后再添加账号');
+      if (!state.shards.shards[shardName]) return smsFail('分片不存在：' + shardName);
+
+      sms.stage = 'logging';
+      sms.msg = '正在验证并添加账号（GitHub Actions）…';
+      sms.msgType = '';
+      sms.runUrl = '';
+      renderSms();
+
+      var run;
+      try {
+        run = await pollLoginRun(
+          { action: 'login', phone: phone, sms_code: code, shard: shardName, label: label },
+          function (r) {
+            sms.msg = r ? loginProgressText(r).replace('短信登录', '添加账号') : '正在触发 GitHub Actions（添加账号）…';
+            renderSms();
+          }
+        );
+      } catch (e) {
+        if (e && e.timeout) {
+          sms.msg = '等待结果超时。请到 GitHub Actions 查看 ' + LOGIN_WORKFLOW + ' 的结果，稍后点「刷新」。';
+          sms.msgType = 'warn';
+          sms.runUrl = e.run && e.run.html_url ? e.run.html_url : '';
+          renderSms();
+          return;
+        }
+        smsFail('添加账号失败：' + errText(e));
+        return;
+      }
+
+      if (run.conclusion === 'success') {
+        state.sms = { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '账号已添加。', msgType: 'ok', runUrl: '' };
+        $('inpCode').value = '';
+        $('inpPhone').value = '';
+        $('inpLabel').value = '';
+        renderSms();
+        try {
+          await reloadAll();
+        } catch (e) {
+          toast('已添加，但刷新数据失败：' + errText(e), 'warn');
+        }
+        toast('账号已添加', 'ok');
+      } else {
+        smsFail(
+          '添加账号失败：' + runFailText(run) + '。常见原因：验证码错误或已过期（5 分钟有效）、分片已满、或写入冲突。请重新「获取验证码」后再试。',
+          'bad',
+          run.html_url || ''
+        );
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 高级：粘贴 refresh_token 导入（可批量）
+   * ------------------------------------------------------------------ */
+  function parseAdvancedTokens(text, defaultPhone) {
+    var map = {};
+    var errors = [];
+    var lines = String(text || '').split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+    lines.forEach(function (line) {
+      var parts = line.split(':').map(function (s) { return s.trim(); });
+      var phone = '';
+      var rt = '';
+      var at = '';
+      if (parts.length >= 2 && WB.isPhone(parts[0])) {
+        phone = parts[0];
+        if (parts.length === 2) {
+          rt = parts[1];
+        } else {
+          at = parts[1];
+          rt = parts.slice(2).join(':');
+        }
+      } else if (parts.length === 1 && WB.isPhone(defaultPhone) && line.length >= 16) {
+        phone = defaultPhone;
+        rt = line;
+      }
+      if (!phone || !rt || rt.length < 16 || /\s/.test(rt)) {
+        errors.push('格式错误：' + (line.length > 20 ? line.slice(0, 20) + '…' : line));
+        return;
+      }
+      if (at && (at.length < 16 || /\s/.test(at))) {
+        errors.push('access_token 格式错误（手机号 ' + WB.maskPhone(phone) + '）');
+        return;
+      }
+      map[phone] = { phone: phone, rt: rt, at: at };
+    });
+    var entries = Object.keys(map).map(function (k) { return map[k]; });
+    return { entries: entries, errors: errors };
+  }
+
+  function setAdvMsg(msg, bad) {
+    var el = $('advMsg');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.className = 'msg' + (bad ? ' bad' : '');
+  }
+
+  function importTokens() {
+    return withBusy(async function () {
+      var shardName = $('inpAdvShard').value || 'default';
       var sh = requireShard(shardName);
-      if (sh.enabled === false) throw new Error('目标分片已停用，请先启用再添加账号');
+      if (sh.enabled === false) throw new Error('分片 ' + shardName + ' 已停用，请先启用');
+      var text = $('inpRt').value.trim();
+      var defaultPhone = $('inpAdvPhone').value.trim();
+      var label = $('inpAdvLabel').value.trim().slice(0, 40);
+      setAdvMsg('');
+      if (!text) { setAdvMsg('请粘贴 refresh_token（每行一个账号，格式：手机号:refresh_token）', true); return; }
+      var parsed = parseAdvancedTokens(text, defaultPhone);
+      if (parsed.errors.length) { setAdvMsg(parsed.errors.join('；'), true); return; }
+      if (!parsed.entries.length) { setAdvMsg('没有可用令牌', true); return; }
 
-      var key = phone || WB.randomId('acc');
-      var masked = phone ? WB.maskPhone(phone) : key;
-
-      // 同一手机号不能同时出现在其它分片
-      if (phone) {
-        var names = Object.keys(state.pools);
-        for (var i = 0; i < names.length; i++) {
-          if (names[i] === shardName) continue;
-          var other = state.pools[names[i]];
-          if (other && other.accounts && other.accounts[phone]) {
-            throw new Error('该手机号已存在于分片 ' + names[i] + '，请先移动或删除该账号');
+      // 跨分片重复检查：同一手机号不允许同时出现在两个分片
+      var shards = WB.shardList(state.shards);
+      for (var i = 0; i < parsed.entries.length; i++) {
+        var e = parsed.entries[i];
+        for (var j = 0; j < shards.length; j++) {
+          var other = shards[j];
+          if (other.name === shardName) continue;
+          var op = state.pools[other.name] || WB.normalizePool(null);
+          if (op.accounts[e.phone]) {
+            setAdvMsg('手机号 ' + WB.maskPhone(e.phone) + ' 已在分片 ' + other.name + '，请先用账号卡片的「移动分片」调整', true);
+            return;
           }
         }
       }
+      var target = state.pools[shardName] || WB.normalizePool(null);
+      var fresh = 0;
+      parsed.entries.forEach(function (e) { if (!target.accounts[e.phone]) fresh++; });
+      var have = WB.poolCount(target);
+      if (have + fresh > MAX_PER_SHARD) {
+        setAdvMsg('分片 ' + shardName + ' 最多 ' + MAX_PER_SHARD + ' 个账号：当前 ' + have + ' 个，本次将新增 ' + fresh + ' 个。请新建分片或先移动账号', true);
+        return;
+      }
 
-      var existingBefore = !!(state.pools[shardName] && state.pools[shardName].accounts && state.pools[shardName].accounts[key]);
-      var res = await state.client.updateJsonFile(
-        WB.poolRel(sh),
-        (existingBefore ? 'chore: 更新账号 ' : 'feat: 添加账号 ') + masked + ' 到分片 ' + shardName,
-        function (base) {
-          var pool = WB.normalizePool(base);
-          var existing = pool.accounts[key];
-          if (!existing) {
-            var count = Object.keys(pool.accounts).length;
-            if (count >= MAX_PER_SHARD) {
-              throw new Error(
-                '分片 ' + shardName + ' 已有 ' + count + ' 个账号（每分片最多 ' + MAX_PER_SHARD +
-                ' 个）。请新建分片，或先移动/删除账号'
-              );
-            }
-          }
-          var now = WB.beijingNow();
-          var acc = existing || {
-            phone: phone || '',
-            label: '',
-            mode: 'standard',
-            enabled: true,
-            shard: shardName,
-            rt: '',
-            at: '',
-            rtUpdated: '',
-            lastSuccessDate: '',
-            updated: ''
-          };
-          if (phone) acc.phone = phone;
-          if (label) acc.label = label;
-          acc.rt = rt;
-          acc.rtUpdated = WB.beijingMinute();
-          acc.shard = shardName;
-          acc.enabled = acc.enabled !== false;
-          acc.mode = acc.mode === 'full' ? 'full' : 'standard';
-          acc.updated = now;
-          pool.accounts[key] = acc;
-          pool.updated = now;
-          return { value: pool };
+      var now = WB.beijingNow();
+      var minute = WB.beijingMinute();
+      var commitMsg = parsed.entries.length === 1
+        ? 'feat: 导入账号 ' + WB.maskPhone(parsed.entries[0].phone) + ' 到分片 ' + shardName
+        : 'feat: 批量导入 ' + parsed.entries.length + ' 个账号到分片 ' + shardName;
+      var res = await state.client.updateJsonFile(WB.poolRel(sh), commitMsg, function (base) {
+        var p = WB.normalizePool(base);
+        var addCount = 0;
+        parsed.entries.forEach(function (e) { if (!p.accounts[e.phone]) addCount++; });
+        if (Object.keys(p.accounts).length + addCount > MAX_PER_SHARD) {
+          throw new Error('分片 ' + shardName + ' 账号已满（最多 ' + MAX_PER_SHARD + ' 个），请刷新后重试');
         }
-      );
+        parsed.entries.forEach(function (e) {
+          var acc = p.accounts[e.phone] || {
+            phone: e.phone, label: '', mode: 'standard', enabled: true,
+            rt: '', at: '', rtUpdated: '', shard: shardName, lastSuccessDate: ''
+          };
+          acc.phone = e.phone;
+          acc.rt = e.rt;
+          acc.at = e.at || '';
+          acc.rtUpdated = minute;
+          if (label) acc.label = label;
+          acc.shard = shardName;
+          if (acc.mode !== 'full') acc.mode = 'standard';
+          if (typeof acc.enabled !== 'boolean') acc.enabled = true;
+          acc.updated = now;
+          p.accounts[e.phone] = acc;
+        });
+        p.updated = now;
+        return { value: p };
+      });
       state.pools[shardName] = WB.normalizePool(res.value);
-      state.poolMissing[shardName] = false;
       $('inpRt').value = '';
-      $('inpPhone').value = '';
-      $('inpLabel').value = '';
-      toast(
-        existingBefore
-          ? '账号 ' + masked + ' 已存在，令牌已更新'
-          : '已添加账号 ' + masked + ' 到分片 ' + shardName,
-        'ok'
-      );
+      setAdvMsg('');
+      toast('已导入 ' + parsed.entries.length + ' 个账号到分片 ' + shardName, 'ok');
     });
   }
 
@@ -607,10 +836,7 @@
           }
         );
         state.shards = WB.normalizeShards(resDef.value);
-        toast(
-          '默认分片运行器已更新：仅影响本中控手动触发的运行；定时任务仍按 workbuddy.yml 内置的 runner 默认值执行',
-          'warn'
-        );
+        toast('默认分片运行器已更新（手动触发时生效；定时任务仍按 workbuddy.yml 默认值）', 'warn');
         return;
       }
 
@@ -750,8 +976,6 @@
         state.pools[name] = WB.normalizePool(null);
         toast('分片已创建，但账号池初始化失败：' + errText(e) + '（可稍后重试添加账号）', 'warn');
       }
-      state.runs[name] = { run: null, error: '' };
-      state.lastRuns[name] = null;
       $('inpShardName').value = '';
       $('inpShardLabel').value = '';
       $('inpShardRunner').value = 'ubuntu-latest';
@@ -802,9 +1026,8 @@
         }
       }
       delete state.pools[name];
-      delete state.runs[name];
-      delete state.lastRuns[name];
-      delete state.force[name];
+      delete state.poolErrors[name];
+      delete state.poolMissing[name];
       toast(
         '分片 ' + name + ' 已移除' + (warnings.length ? '；部分文件删除失败：' + warnings.join('；') : ''),
         warnings.length ? 'warn' : 'ok'
@@ -812,24 +1035,30 @@
     });
   }
 
-  function runShard(name) {
+  /* ------------------------------------------------------------------ *
+   * 立即运行
+   * ------------------------------------------------------------------ */
+  function setRunMsg(msg, type) {
+    state.runMsg = msg || '';
+    state.runMsgType = type || '';
+    var el = $('runMsg');
+    if (!el) return;
+    el.textContent = state.runMsg;
+    el.className = 'msg' + (state.runMsgType ? ' ' + state.runMsgType : '');
+  }
+
+  function runSelected() {
     return withBusy(async function () {
+      var name = $('selRunShard').value;
+      if (!name) throw new Error('请选择要运行的分片');
       var sh = requireShard(name);
-      if (sh.enabled === false) throw new Error('分片已停用，请先启用再运行');
-      var force = !!state.force[name];
+      if (sh.enabled === false) throw new Error('分片 ' + name + ' 已停用，请先启用');
+      var forceEl = $('chkRunForce');
+      var force = !!(forceEl && forceEl.checked);
       var inputs = WB.buildDispatchInputs(sh, force, state.cfg.upstreamRef);
       await state.client.dispatchWorkflow(WB.workflowOf(sh), inputs);
-      toast(
-        '已触发分片 ' + name + ' 的签到' + (force ? '（强制全部）' : '（补跑：仅今日未签）') +
-        '。GitHub 启动需要几秒，稍后会自动刷新最近运行状态。',
-        'ok'
-      );
-      setTimeout(function () {
-        if (!state.connected) return;
-        refreshRunFor(name).then(function () {
-          if (state.connected) render();
-        }).catch(function () { /* 忽略延迟刷新错误 */ });
-      }, 6000);
+      setRunMsg('已触发分片「' + (sh.label || name) + '」的签到' + (force ? '（强制全部）' : '（仅今日未签）') + '，可在 GitHub Actions 查看结果。', 'ok');
+      toast('已触发运行', 'ok');
     });
   }
 
@@ -856,48 +1085,10 @@
   /* ------------------------------------------------------------------ *
    * 渲染
    * ------------------------------------------------------------------ */
-  function runStatusText(status, conclusion) {
-    var st = String(status || '');
-    if (st === 'queued' || st === 'waiting' || st === 'requested' || st === 'pending') return '排队中';
-    if (st === 'in_progress') return '运行中';
-    if (st === 'completed') {
-      var map = {
-        success: '成功',
-        failure: '失败',
-        cancelled: '已取消',
-        timed_out: '超时',
-        skipped: '已跳过',
-        neutral: '完成',
-        action_required: '需要处理',
-        stale: '已过期'
-      };
-      return map[conclusion] || (conclusion ? String(conclusion) : '已完成');
-    }
-    return st || '未知';
-  }
-
-  function runTagClass(status, conclusion) {
-    var st = String(status || '');
-    if (st === 'queued' || st === 'in_progress' || st === 'waiting' || st === 'requested' || st === 'pending') return 'warn';
-    if (st === 'completed') {
-      if (conclusion === 'success' || conclusion === 'neutral') return 'ok';
-      if (conclusion === 'skipped') return 'dim';
-      return 'bad';
-    }
-    return 'dim';
-  }
-
-  function fmtTime(iso) {
-    if (!iso) return '';
-    var d = new Date(iso);
-    if (isNaN(d.getTime())) return String(iso);
-    var b = new Date(d.getTime() + 8 * 3600 * 1000);
-    return b.getUTCFullYear() + '-' + pad2(b.getUTCMonth() + 1) + '-' + pad2(b.getUTCDate()) +
-      ' ' + pad2(b.getUTCHours()) + ':' + pad2(b.getUTCMinutes());
-  }
-
   function flattenAccounts() {
     var list = [];
+    var handles = {};
+    var n = 0;
     WB.shardList(state.shards).forEach(function (sh) {
       var pool = state.pools[sh.name] || WB.normalizePool(null);
       Object.keys(pool.accounts || {})
@@ -906,9 +1097,12 @@
           return String(b.acc.updated || '').localeCompare(String(a.acc.updated || ''));
         })
         .forEach(function (item) {
-          list.push({ key: item.key, acc: item.acc, shard: sh });
+          var handle = 'k' + (n++);
+          handles[handle] = item.key;
+          list.push({ key: item.key, acc: item.acc, shard: sh, handle: handle });
         });
     });
+    keyHandles = handles;
     return list;
   }
 
@@ -919,27 +1113,26 @@
     var mode = acc.mode === 'full' ? 'full' : 'standard';
     var enabled = acc.enabled !== false;
     var todayDone = (acc.lastSuccessDate || '') === state.today;
-    var safeKey = h(key);
+    var safeKey = h(item.handle || '');
     var safeShard = h(sh.name);
     var shardOpts = WB.shardList(state.shards).map(function (s) {
       return '<option value="' + h(s.name) + '"' + (s.name === sh.name ? ' selected' : '') + '>' +
         h(s.label || s.name) + '</option>';
     }).join('');
+    var title = WB.accountTitle(key, acc);
 
     return '' +
       '<article class="card acc' + (enabled ? '' : ' disabled') + '">' +
         '<div class="acc-head">' +
           '<div class="acc-id">' +
-            '<div class="acc-name">' + h(WB.accountTitle(key, acc)) +
+            '<div class="acc-name">' + h(title) +
               (todayDone
                 ? '<span class="tag ok">今日已签</span>'
                 : '<span class="tag dim">今日未签</span>') +
               (acc.rt ? '' : '<span class="tag bad">缺少令牌</span>') +
             '</div>' +
-            (acc.label ? '<div class="acc-label">' + h(acc.label) + '</div>' : '') +
             '<div class="acc-sub">分片 ' + h(sh.label || sh.name) +
-              (acc.lastSuccessDate ? ' · 最近成功 ' + h(acc.lastSuccessDate) : '') +
-              ' · 更新 ' + h(acc.updated || '—') + '</div>' +
+              (acc.lastSuccessDate ? ' · 最近成功 ' + h(acc.lastSuccessDate) : '') + '</div>' +
           '</div>' +
           '<label class="toggle"><input type="checkbox" data-action="toggle-account" data-key="' + safeKey +
             '" data-shard="' + safeShard + '"' + (enabled ? ' checked' : '') + '><span>' +
@@ -967,40 +1160,12 @@
     var pool = state.pools[name] || WB.normalizePool(null);
     var count = WB.poolCount(pool);
     var enabled = sh.enabled !== false;
-    var runInfo = state.runs[name];
-    var run = runInfo && runInfo.run;
-    var last = state.lastRuns[name];
     var safeName = h(name);
-
-    var runHtml;
-    if (run) {
-      var status = run.status || '';
-      var conclusion = run.conclusion || '';
-      runHtml = '<div class="run">' +
-        '<span class="tag ' + runTagClass(status, conclusion) + '">' + h(runStatusText(status, conclusion)) + '</span>' +
-        '<span class="run-time">' + h(fmtTime(run.created_at)) +
-          (run.run_number ? ' · #' + h(run.run_number) : '') + '</span>' +
-        (run.html_url
-          ? ' <a class="link" href="' + h(run.html_url) + '" target="_blank" rel="noopener">查看日志</a>'
-          : '') +
-        '</div>';
-    } else if (runInfo && runInfo.error) {
-      runHtml = '<div class="run dim">最近运行：读取失败（' + h(runInfo.error) + '）</div>';
-    } else {
-      runHtml = '<div class="run dim">最近运行：暂无记录</div>';
-    }
-
-    var lastHtml = '';
-    if (last) {
-      lastHtml = '<div class="run dim">上次运行摘要：' + (last.ok ? '成功' : '有失败') +
-        ' · ' + h(last.accounts != null ? last.accounts : '?') + ' 个账号' +
-        (last.finishedAt ? ' · ' + h(last.finishedAt) : '') + '</div>';
-    }
     var poolErr = state.poolErrors && state.poolErrors[name]
       ? '<div class="run bad">账号池读取失败：' + h(state.poolErrors[name]) + '</div>'
       : '';
     var poolMissing = state.poolMissing && state.poolMissing[name]
-      ? '<div class="run dim">账号池文件尚不存在（' + h(WB.poolRel(sh)) + '），首次添加账号时会自动创建</div>'
+      ? '<div class="run dim">账号池文件尚不存在（' + h(WB.poolRel(sh)) + '），首次添加账号时会创建</div>'
       : '';
 
     return '' +
@@ -1010,18 +1175,11 @@
             '<div class="shard-name">' + h(sh.label || name) + ' <span class="tag">' + safeName + '</span></div>' +
             '<div class="shard-sub">账号 ' + count + '/' + MAX_PER_SHARD +
               ' · 运行器 ' + h((sh.runner || []).join(', ')) + '</div>' +
-            '<div class="shard-sub">工作流 ' + h(WB.workflowOf(sh)) + '</div>' +
           '</div>' +
           '<label class="toggle"><input type="checkbox" data-action="toggle-shard" data-shard="' + safeName +
             '"' + (enabled ? ' checked' : '') + '><span>' + (enabled ? '已启用' : '已停用') + '</span></label>' +
         '</div>' +
-        runHtml + lastHtml + poolErr + poolMissing +
-        '<div class="row run-row">' +
-          '<button type="button" class="btn primary" data-action="run-shard" data-shard="' + safeName + '"' +
-            (enabled ? '' : ' disabled') + '>立即运行</button>' +
-          '<label class="force"><input type="checkbox" data-action="force-shard" data-shard="' + safeName + '"' +
-            (state.force[name] ? ' checked' : '') + '><span>强制全部</span></label>' +
-        '</div>' +
+        poolErr + poolMissing +
         '<div class="row shard-actions">' +
           '<button type="button" class="btn small" data-action="rename-shard" data-shard="' + safeName + '">改名</button>' +
           '<button type="button" class="btn small" data-action="edit-runner" data-shard="' + safeName + '">运行器</button>' +
@@ -1029,9 +1187,6 @@
             ? '<span class="hint-inline">默认分片不可删除</span>'
             : '<button type="button" class="btn small danger" data-action="delete-shard" data-shard="' + safeName + '">删除</button>') +
         '</div>' +
-        (name === 'default'
-          ? '<p class="hint">默认分片的运行器：本中控手动触发时会作为 runner 输入传入；定时任务仍按 workbuddy.yml 的默认值。</p>'
-          : '') +
       '</article>';
   }
 
@@ -1067,17 +1222,57 @@
       (state.busy ? ' · <span class="busy">处理中…</span>' : '');
   }
 
-  function renderAccountShardOptions() {
-    var sel = $('inpAccShard');
-    var prev = sel.value;
+  function renderShardSelects() {
     var shards = WB.shardList(state.shards);
-    sel.innerHTML = shards.map(function (s) {
-      var pool = state.pools[s.name] || WB.normalizePool(null);
-      var n = WB.poolCount(pool);
-      return '<option value="' + h(s.name) + '">' + h(s.label || s.name) +
-        '（' + n + '/' + MAX_PER_SHARD + (s.enabled === false ? '，已停用' : '') + '）</option>';
-    }).join('');
-    if (prev && shards.some(function (s) { return s.name === prev; })) sel.value = prev;
+    function options(withCount) {
+      return shards.map(function (s) {
+        var n = WB.poolCount(state.pools[s.name] || WB.normalizePool(null));
+        var tail = s.enabled === false ? '，已停用' : '';
+        return '<option value="' + h(s.name) + '">' + h(s.label || s.name) +
+          (withCount ? '（' + n + '/' + MAX_PER_SHARD + tail + '）' : (tail ? '（已停用）' : '')) + '</option>';
+      }).join('');
+    }
+    ['inpAccShard', 'inpAdvShard'].forEach(function (id) {
+      var sel = $(id);
+      if (!sel) return;
+      var prev = sel.value;
+      sel.innerHTML = options(true);
+      if (prev && shards.some(function (s) { return s.name === prev; })) sel.value = prev;
+    });
+    var runSel = $('selRunShard');
+    if (runSel) {
+      var prevRun = runSel.value;
+      runSel.innerHTML = options(false);
+      if (prevRun && shards.some(function (s) { return s.name === prevRun; })) runSel.value = prevRun;
+    }
+  }
+
+  function renderSms() {
+    var sms = state.sms;
+    var btnSend = $('btnSendSms');
+    if (!btnSend) return;
+    var busy = state.busy;
+    var sending = sms.stage === 'sending';
+    var logging = sms.stage === 'logging';
+    btnSend.disabled = busy;
+    btnSend.textContent = sending ? '正在发送…' : (sms.sent ? '重新获取验证码' : '获取验证码');
+    var btnLogin = $('btnLogin');
+    if (btnLogin) {
+      btnLogin.disabled = busy || !sms.sent;
+      btnLogin.textContent = logging ? '正在验证并添加…' : '添加账号';
+    }
+    var inpCode = $('inpCode');
+    if (inpCode) inpCode.disabled = !sms.sent;
+    var msgEl = $('smsMsg');
+    if (msgEl) {
+      var html = h(sms.msg || '');
+      if (sms.runUrl && /^https:\/\/github\.com\//.test(sms.runUrl)) {
+        html += (sms.msg ? ' ' : '') +
+          '<a class="link" target="_blank" rel="noopener noreferrer" href="' + h(sms.runUrl) + '">查看运行详情</a>';
+      }
+      msgEl.innerHTML = html;
+      msgEl.className = 'msg' + (sms.msgType === 'bad' ? ' bad' : (sms.msgType === 'ok' ? ' ok' : (sms.msgType === 'warn' ? ' warn' : '')));
+    }
   }
 
   function renderConnected() {
@@ -1089,15 +1284,21 @@
 
     var accountListEl = $('accountList');
     if (!list.length) {
-      accountListEl.innerHTML = '<div class="empty">还没有账号。展开下面的「＋ 添加账号」，粘贴 refresh_token 即可加入账号池。</div>';
+      accountListEl.innerHTML = '<div class="empty">还没有账号。在上面输入手机号，获取验证码即可添加。</div>';
     } else {
       accountListEl.innerHTML = list.map(accountCard).join('');
     }
 
     var shards = WB.shardList(state.shards);
     $('shardList').innerHTML = shards.map(shardCard).join('');
+    renderShardSelects();
+    renderSms();
 
-    renderAccountShardOptions();
+    var runEl = $('runMsg');
+    if (runEl) {
+      runEl.textContent = state.runMsg;
+      runEl.className = 'msg' + (state.runMsgType ? ' ' + state.runMsgType : '');
+    }
 
     var refInput = $('inpUpstreamRef');
     if (refInput && document.activeElement !== refInput) {
@@ -1159,14 +1360,14 @@
     if (!btn || btn.disabled) return;
     var action = btn.getAttribute('data-action');
     var shard = btn.getAttribute('data-shard') || '';
-    var key = btn.getAttribute('data-key') || '';
+    var key = keyHandles[btn.getAttribute('data-key') || ''] || '';
 
     if (action === 'set-mode') {
+      if (!key) return;
       setAccountMode(shard, key, btn.getAttribute('data-mode'));
     } else if (action === 'delete-account') {
+      if (!key) return;
       deleteAccount(shard, key);
-    } else if (action === 'run-shard') {
-      runShard(shard);
     } else if (action === 'rename-shard') {
       renameShard(shard);
     } else if (action === 'edit-runner') {
@@ -1182,16 +1383,16 @@
     var action = t.getAttribute('data-action');
     if (!action) return;
     var shard = t.getAttribute('data-shard') || '';
-    var key = t.getAttribute('data-key') || '';
+    var key = keyHandles[t.getAttribute('data-key') || ''] || '';
 
     if (action === 'toggle-account') {
+      if (!key) return;
       toggleAccount(shard, key, !!t.checked);
     } else if (action === 'toggle-shard') {
       toggleShard(shard, !!t.checked);
     } else if (action === 'move-account') {
+      if (!key) return;
       moveAccount(key, shard, t.value);
-    } else if (action === 'force-shard') {
-      state.force[shard] = !!t.checked;
     }
   }
 
@@ -1202,12 +1403,47 @@
     });
     $('addAccountForm').addEventListener('submit', function (ev) {
       ev.preventDefault();
-      addAccount();
+      if (state.busy) return;
+      if (state.sms.sent && $('inpCode').value.trim()) loginWithSms();
+      else sendSmsCode();
+    });
+    $('advImportForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      importTokens();
     });
     $('addShardForm').addEventListener('submit', function (ev) {
       ev.preventDefault();
       addShard();
     });
+    $('btnSendSms').addEventListener('click', function () {
+      if (!state.busy) sendSmsCode();
+    });
+    $('btnLogin').addEventListener('click', function () {
+      if (!state.busy) loginWithSms();
+    });
+    $('btnRunNow').addEventListener('click', function () {
+      if (!state.busy) runSelected();
+    });
+    var inpPhone = $('inpPhone');
+    if (inpPhone) {
+      inpPhone.addEventListener('input', function () {
+        var sms = state.sms;
+        if (sms.sent && sms.phone !== inpPhone.value.trim()) {
+          sms.sent = false;
+          sms.stage = 'idle';
+          sms.msg = '手机号已更改，请重新获取验证码。';
+          sms.msgType = 'warn';
+          sms.runUrl = '';
+          renderSms();
+        }
+      });
+    }
+    var runSel = $('selRunShard');
+    if (runSel) {
+      runSel.addEventListener('change', function () {
+        setRunMsg('');
+      });
+    }
     $('btnRefresh').addEventListener('click', function () {
       if (!state.connected) return;
       withBusy(async function () {
