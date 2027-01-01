@@ -31,7 +31,7 @@ UA = (
 )
 PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
 CODE_RE = re.compile(r"^\d{4,8}$")
-MAX_ACCOUNTS_PER_SHARD = 2
+MAX_ACCOUNTS_PER_SHARD = 4
 API = "https://www.workbuddy.cn"
 
 
