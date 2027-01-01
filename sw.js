@@ -4,7 +4,7 @@
  */
 'use strict';
 
-var CACHE = 'wbc-shell-v1';
+var CACHE = 'wbc-shell-v2';
 var SHELL = [
   './',
   './index.html',
