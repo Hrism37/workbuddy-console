@@ -9,13 +9,13 @@
  */
 'use strict';
 
-var CACHE = 'wbc-shell-v3';
+var CACHE = 'wbc-shell-v4';
 var SHELL = [
   './',
   './index.html',
-  './styles.css?v=3',
-  './js/api.js?v=3',
-  './js/app.js?v=3',
+  './styles.css?v=4',
+  './js/api.js?v=4',
+  './js/app.js?v=4',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'
