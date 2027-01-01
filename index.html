@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-build="v4">
+<html lang="zh-CN" data-build="v6">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -14,7 +14,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=4">
+<link rel="stylesheet" href="styles.css?v=6">
 </head>
 <body>
 
@@ -67,7 +67,7 @@
       <p class="hint">GitHub REST API 支持浏览器直接调用；若提示网络失败，请检查手机网络。</p>
     </form>
 
-    <p class="foot-note">build v4 · 开源 MIT · 纯静态 PWA · 无后台进程 · 无追踪</p>
+    <p class="foot-note">build v6 · 开源 MIT · 纯静态 PWA · 无后台进程 · 无追踪</p>
   </section>
 
   <!-- ============ 已连接：主界面 ============ -->
@@ -79,6 +79,10 @@
     <details id="fileCheckBox" class="card form collapsible" hidden>
       <summary>必需文件检查 <span id="fileCheckSummary"></span></summary>
       <div id="fileCheckBody"></div>
+    </details>
+    <details id="triggerDiagBox" class="card form collapsible" hidden>
+      <summary>触发诊断</summary>
+      <div id="triggerDiagBody"></div>
     </details>
 
     <!-- ① 添加账号：手机号 + 验证码 -->
@@ -95,6 +99,7 @@
           <button id="btnSendSms" class="btn primary block" type="button">获取验证码</button>
           <label for="inpCode">验证码</label>
           <input id="inpCode" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="短信里的验证码">
+          <p class="hint">发送失败也可能是上一次其实已成功：若已收到短信，直接填写验证码点「添加账号」即可。</p>
           <button id="btnLogin" class="btn primary block" type="button" disabled>添加账号</button>
           <p id="smsMsg" class="msg" role="status" aria-live="polite"></p>
         </form>
@@ -175,7 +180,7 @@
       </details>
     </section>
 
-    <footer class="foot-note">WorkBuddy 中控 · build v4 · MIT License · PWA 外壳可离线，数据需联网直连 GitHub</footer>
+    <footer class="foot-note">WorkBuddy 中控 · build v6 · MIT License · PWA 外壳可离线，数据需联网直连 GitHub</footer>
   </section>
 </main>
 
@@ -185,7 +190,7 @@
   <p class="noscript">需要启用 JavaScript 才能使用 WorkBuddy 中控。</p>
 </noscript>
 
-<script src="js/api.js?v=4"></script>
-<script src="js/app.js?v=4"></script>
+<script src="js/api.js?v=6"></script>
+<script src="js/app.js?v=6"></script>
 </body>
 </html>
