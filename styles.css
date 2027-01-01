@@ -638,3 +638,26 @@ details.collapsible > summary + * { margin-top: 10px; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* ---------- 增量：短信登录与精简布局 ---------- */
+.msg.ok { color: var(--good); }
+.msg.warn { color: var(--warn); }
+
+.card details.collapsible {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+input:disabled,
+select:disabled,
+textarea:disabled {
+  opacity: 0.62;
+}
+
+.form label.force {
+  display: inline-flex;
+  margin-top: 14px;
+}
+
+#advBox .hint { margin-top: 8px; }
