@@ -666,11 +666,13 @@ textarea:disabled {
 .repo-pick { margin-top: 8px; }
 
 #connDiagBody .msg,
-#fileCheckBody .msg {
+#fileCheckBody .msg,
+#triggerDiagBody .msg {
   margin-top: 4px;
   font-size: 12.5px;
   line-height: 1.6;
 }
 
 #connDiagBody .msg:first-child,
-#fileCheckBody .msg:first-child { margin-top: 0; }
+#fileCheckBody .msg:first-child,
+#triggerDiagBody .msg:first-child { margin-top: 0; }
