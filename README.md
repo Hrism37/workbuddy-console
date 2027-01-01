@@ -65,7 +65,7 @@
      - **Actions: Read and write**（列出运行、触发 `workflow_dispatch`）
      - **Workflows: Read and write**（新建/修改 `.github/workflows/` 下的文件需要）
    - 有效期按需设置，建议较短（如 30 天），并定期轮换。
-3. 用手机或电脑浏览器打开 <https://hrism37.github.io/workbuddy-console/>，粘贴 PAT 和仓库名，点击「连接并加载」。
+3. 用手机或电脑浏览器打开 <https://hrism37.github.io/workbuddy-console/>，粘贴 PAT，仓库可直接填 `owner/name`（或粘贴完整 GitHub 链接），也可以从「从令牌可见仓库选择」里点选；分支留空即用默认分支。点击「连接并加载」。
 4. 想当 App 用：浏览器菜单里选「安装应用 / 添加到主屏幕」。之后可以离线打开页面外壳（数据读写仍需联网）。
 
 > 网络说明：GitHub REST API 支持浏览器跨域调用（CORS），本应用在浏览器内直接请求 `api.github.com`。若网络环境无法访问 GitHub，面板会提示网络错误；此时需要换网络或使用能访问 GitHub 的浏览器环境。
@@ -168,13 +168,25 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 ### 每次部署必须 bump 版本（缓存维护）
 
-GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v3`）：
+GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v4`）：
 
-1. `sw.js`：`var CACHE = 'wbc-shell-v3'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
-2. `index.html`：`<html data-build="v3">`、`styles.css?v=3`、`js/api.js?v=3`、`js/app.js?v=3` 以及页脚小字 `build v3` 同步更新；
-3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v3`。
+1. `sw.js`：`var CACHE = 'wbc-shell-v4'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
+2. `index.html`：`<html data-build="v4">`、`styles.css?v=4`、`js/api.js?v=4`、`js/app.js?v=4` 以及页脚小字 `build v4` 同步更新；
+3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v4`。
 
 `sw.js` 的导航与静态资源都采用 **network-first**（`fetch(..., {cache:'no-store'})` 绕过 HTTP 缓存，成功后写回新缓存，离线时回退缓存），所以只要 HTML 与资源 URL 的版本号变了，旧缓存会自动失效并被清理。用户侧若仍看到旧界面，做一次**强制刷新**（下拉刷新/清除该站点数据）或**无痕窗口**打开验证即可。
+
+---
+
+## 排错：连接报 404
+
+「连接并加载」提示 `找不到资源（仓库、分支或文件不存在，或令牌无权访问该私有仓库）` 时，展开连接表单下方的「**连接自检**」按顺序核对：
+
+1. **令牌账号不匹配（最常见）**：自检会显示「该令牌属于账号 A，看不到 B 的私有仓库」。私有仓库只有 owner 或被授权的协作者账号能看到——请确认你是在**仓库 owner 账号 B** 下创建 PAT，而不是其它小号（例如在 GitHub 右上角从头像确认当前登录账号）。`/user/repos` 列表里没有目标仓库就是这种情况。
+2. **fine-grained PAT 没勾选该仓库**：创建 PAT 时 Repository access 选 **Only select repositories → 勾选 workbuddy-auto**；Repository permissions 至少授予 **Contents: Read and write**、**Actions: Read and write**（新建/修改 `.github/workflows/` 文件还需 **Workflows: Read and write**）。权限不足时自检会显示 `HTTP 403` 指引。
+3. **仓库名拼错或粘贴成链接**：仓库框支持 `owner/name`、`https://github.com/owner/repo`、`https://github.com/owner/repo.git`、`git@github.com:owner/repo.git`，会自动拆出并归一化；PAT 填好并离开输入框后，还会出现「从令牌可见仓库选择」下拉，直接点选即可填好仓库与默认分支。
+4. **分支大小写/不存在**：分支框留空即用默认分支；如果填写的分支只与默认分支大小写不同（例如 `MAin`），或该分支不存在，连接时会自动改用默认分支并提示「已改用默认分支 main」。连接成功后展开主界面的「**必需文件检查**」可确认 `shards.json`、`pool.json`、`.github/workflows/workbuddy.yml`、`.github/workflows/workbuddy-login.yml` 是否在当前分支上。
+5. **401 / 403**：401 表示 PAT 无效或已过期（重新创建）；403 表示权限不足或被限流（检查仓库勾选与权限，稍后再试）。
 
 ---
 
