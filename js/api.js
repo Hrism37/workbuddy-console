@@ -17,7 +17,7 @@
     branch: 'main',
     // 上游 WorkBuddy-Daily 锁定版本（v74 对应提交），与 workbuddy.yml 的 workflow_dispatch 默认值一致
     upstreamRef: '6d9c7f58ad5bf8a68270546c0fd08a84a33d3ab7',
-    maxAccountsPerShard: 2,
+    maxAccountsPerShard: 4,
     maxAccountsTotal: 8,
     maxShards: 4
   };
@@ -292,12 +292,12 @@
       'jobs:',
       '  checkin:',
       '    runs-on: ' + runner,
-      '    timeout-minutes: 90',
+      '    timeout-minutes: 120',
       '    env:',
       '      TZ: Asia/Shanghai',
       '      WORKBUDDY_NOTIFY: "0"',
       '      WORKBUDDY_MP_GAP: "45"',
-      '      WORKBUDDY_TIMEOUT: "2700"',
+      '      WORKBUDDY_TIMEOUT: "5400"',
       '      WORKBUDDY_SHARD: "' + name + '"',
       "      WORKBUDDY_FORCE: ${{ inputs.force || github.event.client_payload.force || 'false' }}",
       '    steps:',
