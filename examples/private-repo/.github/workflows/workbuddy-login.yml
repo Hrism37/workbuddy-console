@@ -1,0 +1,54 @@
+name: WorkBuddy 短信登录（中控触发）
+
+# 由 WorkBuddy 中控（浏览器）dispatch 触发，在 GitHub Actions 里完成短信登录并把令牌写入私有仓库账号池。
+# action=send 发送验证码；action=login 用验证码换令牌、写入/移动账号并提交推送。
+# 注意：sms_code 会出现在本私有仓库的 run 元数据里（仅 300 秒有效、仅仓库可见）；
+# refresh_token / access_token 只写入账号池文件，绝不进入 input 或日志。
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "send=发送验证码；login=验证码换令牌并写入账号池"
+        required: true
+        default: "send"
+      phone:
+        description: "11 位手机号"
+        required: true
+      sms_code:
+        description: "短信验证码（仅 action=login 时填写，5 分钟内有效）"
+        required: false
+        default: ""
+      shard:
+        description: "目标分片名（默认 default）"
+        required: false
+        default: "default"
+      label:
+        description: "账号备注（可选，最多 40 字）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: login-${{ inputs.phone }}
+  cancel-in-progress: false
+
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 拉取账号池仓库
+        uses: actions/checkout@v4
+
+      - name: 执行登录动作
+        env:
+          ACTION: ${{ inputs.action }}
+          PHONE: ${{ inputs.phone }}
+          SMS_CODE: ${{ inputs.sms_code }}
+          SHARD: ${{ inputs.shard }}
+          LABEL: ${{ inputs.label }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 login_action.py
