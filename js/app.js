@@ -29,6 +29,7 @@
       owner: WB.DEFAULTS.owner,
       repo: WB.DEFAULTS.repo,
       branch: 'main',
+      branchExplicit: false,
       upstreamRef: WB.DEFAULTS.upstreamRef
     },
     token: '',
@@ -43,6 +44,10 @@
     poolMissing: {},
     today: WB.beijingToday(),
     connError: '',
+    notice: '',
+    diagLines: [],
+    fileCheck: null,
+    repos: [],
     sms: { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '', msgType: '', runUrl: '' },
     runMsg: '',
     runMsgType: ''
@@ -85,12 +90,7 @@
   }
 
   function parseRepoFull(text) {
-    var parts = String(text || '').trim().split('/');
-    if (parts.length !== 2) return null;
-    var owner = parts[0].trim();
-    var repo = parts[1].trim();
-    if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) return null;
-    return { owner: owner, repo: repo };
+    return WB.parseRepoInput(text);
   }
 
   function beijingToday() {
@@ -109,6 +109,7 @@
         if (typeof cfg.owner === 'string' && cfg.owner) state.cfg.owner = cfg.owner;
         if (typeof cfg.repo === 'string' && cfg.repo) state.cfg.repo = cfg.repo;
         if (typeof cfg.branch === 'string' && cfg.branch) state.cfg.branch = cfg.branch;
+        state.cfg.branchExplicit = cfg.branchExplicit === true;
         if (typeof cfg.upstreamRef === 'string' && cfg.upstreamRef) state.cfg.upstreamRef = cfg.upstreamRef;
       }
     } catch (e) {
@@ -122,6 +123,7 @@
         owner: state.cfg.owner,
         repo: state.cfg.repo,
         branch: state.cfg.branch,
+        branchExplicit: !!state.cfg.branchExplicit,
         upstreamRef: state.cfg.upstreamRef
       }));
     } catch (e) { /* 忽略存储失败 */ }
@@ -161,11 +163,20 @@
     state.poolErrors = {};
     state.poolMissing = {};
     state.connError = '';
+    state.notice = '';
+    state.diagLines = [];
+    state.fileCheck = null;
+    state.repos = [];
+    state.cfg.branchExplicit = false;
     state.runMsg = '';
     state.runMsgType = '';
     clearSmsState();
     var patInput = $('inpPat');
     if (patInput) patInput.value = '';
+    var branchInput = $('inpBranch');
+    if (branchInput) branchInput.value = '';
+    var repoPickWrap = $('repoPickWrap');
+    if (repoPickWrap) repoPickWrap.hidden = true;
     render();
     toast('已清除本机保存的凭据', 'ok');
   }
@@ -177,8 +188,11 @@
     if (state.busy || state.connecting) return;
     var token = $('inpPat').value.trim();
     var repoStr = $('inpRepo').value.trim();
-    var branch = $('inpBranch').value.trim() || 'main';
+    var branchInput = $('inpBranch').value.trim();
     state.connError = '';
+    state.notice = '';
+    state.diagLines = [];
+    state.fileCheck = null;
 
     if (!token) {
       state.connError = '请先粘贴 GitHub PAT';
@@ -192,28 +206,58 @@
     }
     var parsed = parseRepoFull(repoStr);
     if (!parsed) {
-      state.connError = '仓库格式应为 owner/name，例如 Hrism37/workbuddy-auto';
+      state.connError = '仓库格式应为 owner/name 或 GitHub 链接，例如 Hrism37/workbuddy-auto';
       render();
       return;
     }
-    var cfg = {
-      owner: parsed.owner,
-      repo: parsed.repo,
-      branch: branch,
-      upstreamRef: state.cfg.upstreamRef || WB.DEFAULTS.upstreamRef
-    };
 
     state.connecting = true;
     render();
     try {
-      var client = new WB.GhClient(cfg, token);
+      var client = new WB.GhClient({
+        owner: parsed.owner,
+        repo: parsed.repo,
+        branch: branchInput || 'main',
+        upstreamRef: state.cfg.upstreamRef || WB.DEFAULTS.upstreamRef
+      }, token);
       var repo = await client.getRepo();
       if (repo && repo.private === false) {
         throw new Error(
           '该仓库是公开仓库：账号池会保存 refresh_token，禁止在公开仓库使用本中控。请改用私有仓库。'
         );
       }
+
+      // 分支自动纠正：留空 / 仅大小写不同 / 分支不存在 → 使用仓库默认分支
+      var defaultBranch = String(repo.default_branch || 'main');
+      var resolvedBranch = defaultBranch;
+      var notice = '';
+      if (branchInput) {
+        if (branchInput === defaultBranch) {
+          resolvedBranch = branchInput;
+        } else if (branchInput.toLowerCase() === defaultBranch.toLowerCase()) {
+          resolvedBranch = defaultBranch;
+          notice = '已改用默认分支 ' + defaultBranch + '（原填 ' + branchInput + ' 与默认分支仅大小写不同）';
+        } else {
+          var branchInfo = await client.getBranch(branchInput);
+          if (branchInfo) {
+            resolvedBranch = branchInput;
+          } else {
+            resolvedBranch = defaultBranch;
+            notice = '分支 ' + branchInput + ' 不存在，已改用默认分支 ' + defaultBranch;
+          }
+        }
+      }
+      client.cfg.branch = resolvedBranch;
+
+      var cfg = {
+        owner: parsed.owner,
+        repo: parsed.repo,
+        branch: resolvedBranch,
+        branchExplicit: !!branchInput,
+        upstreamRef: state.cfg.upstreamRef || WB.DEFAULTS.upstreamRef
+      };
       state.cfg = cfg;
+      state.notice = notice;
       state.token = token;
       state.client = client;
       state.repoInfo = repo;
@@ -221,17 +265,22 @@
       saveCfgToStorage();
       savePatToStorage(token);
       $('inpPat').value = '';
+      if (branchInput && resolvedBranch !== branchInput && $('inpBranch')) {
+        $('inpBranch').value = resolvedBranch;
+      }
       state.shards = WB.normalizeShards(null);
       try {
         await reloadAll();
       } catch (e) {
         toast('仓库数据加载失败：' + errText(e), 'bad');
       }
+      if (notice) toast(notice, 'warn');
     } catch (e) {
       state.connected = false;
       state.client = null;
       state.token = '';
       state.connError = errText(e);
+      await runDiagnostics(token, parsed, e);
     } finally {
       state.connecting = false;
       render();
@@ -261,6 +310,11 @@
     await Promise.all(shards.map(function (sh) {
       return loadShardData(sh, client);
     }));
+    try {
+      await checkRequiredFiles(client);
+    } catch (e) {
+      /* 必需文件检查失败不影响主流程 */
+    }
   }
 
   async function loadShardData(sh, client) {
@@ -287,6 +341,196 @@
       if (state.client !== client) return;
       state.pools[name] = WB.normalizePool(null);
       state.poolErrors[name] = errText(e);
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 连接自检 / 必需文件检查 / 令牌可见仓库选择
+   * ------------------------------------------------------------------ */
+  async function runDiagnostics(token, parsed, primaryErr) {
+    var lines = [];
+    var diag = new WB.GhClient({
+      owner: parsed.owner,
+      repo: parsed.repo,
+      branch: state.cfg.branch || 'main',
+      upstreamRef: state.cfg.upstreamRef
+    }, token);
+
+    // ① 令牌属于哪个账号
+    var me = null;
+    try {
+      me = await diag.getUser();
+      lines.push({ tone: 'ok', text: '① 令牌属于账号：' + (me.login || '（未返回登录名）') });
+    } catch (e) {
+      lines.push({
+        tone: 'bad',
+        text: '① 读取令牌账号失败：' + errText(e) + (e.status === 401 ? '。令牌可能已过期或被撤销，请重新创建。' : '')
+      });
+    }
+
+    // ② 目标仓库 GET 结果
+    var repoStatus = primaryErr && primaryErr.status ? primaryErr.status : 0;
+    try {
+      var repo = await diag.getRepo();
+      repoStatus = 200;
+      lines.push({
+        tone: 'ok',
+        text: '② 仓库 ' + parsed.owner + '/' + parsed.repo + '：可访问（HTTP 200）' +
+          (repo.private === false ? '（公开仓库，本中控会拒绝使用）' : '')
+      });
+    } catch (e) {
+      repoStatus = e.status || 0;
+      lines.push({
+        tone: 'bad',
+        text: '② 仓库 ' + parsed.owner + '/' + parsed.repo + '：HTTP ' + (e.status || '网络失败') +
+          '（' + errText(e) + '）'
+      });
+    }
+
+    // ③ 令牌可见仓库里有没有名字相近的
+    var repos = null;
+    try {
+      repos = await diag.listMyRepos();
+    } catch (e) {
+      lines.push({ tone: 'warn', text: '③ 无法列出令牌可见的仓库：' + errText(e) });
+    }
+    if (repos) {
+      var want = (parsed.owner + '/' + parsed.repo).toLowerCase();
+      var near = repos.filter(function (r) {
+        var full = String((r && r.full_name) || '').toLowerCase();
+        return /workbuddy|workbody/.test(full) || full === want;
+      });
+      if (near.length) {
+        lines.push({
+          tone: 'warn',
+          text: '③ 令牌可见的相近仓库：' + near.slice(0, 5).map(function (r) {
+            return String(r.full_name || '?') + (r.private ? '（私有）' : '（公开）');
+          }).join('、') + '。你是不是想选其中一个？'
+        });
+      } else {
+        lines.push({ tone: 'warn', text: '③ 令牌可见仓库中没有名称相近（含 workbuddy / workbody）的仓库。' });
+      }
+    }
+
+    // ④ 令牌账号与仓库 owner 不一致
+    var meLogin = me && me.login ? String(me.login) : '';
+    if (meLogin && meLogin.toLowerCase() !== parsed.owner.toLowerCase()) {
+      lines.push({
+        tone: 'bad',
+        text: '④ 该令牌属于账号 ' + meLogin + '，看不到 ' + parsed.owner + ' 的私有仓库；请用 ' + parsed.owner +
+          ' 账号创建 PAT，或在 fine-grained PAT 里勾选该仓库并给 Contents 读写。'
+      });
+    }
+
+    // ⑤ 401 / 403 指引
+    if (repoStatus === 401) {
+      lines.push({ tone: 'bad', text: '⑤ HTTP 401：令牌无效或已过期，请重新创建 PAT 后再连接。' });
+    } else if (repoStatus === 403) {
+      lines.push({
+        tone: 'warn',
+        text: '⑤ HTTP 403：权限不足或触发限流。请确认 fine-grained PAT 已勾选该私有仓库，并授予 Contents 读写、Actions 读写（修改工作流还需 Workflows 读写）。'
+      });
+    }
+
+    state.diagLines = lines;
+  }
+
+  function renderDiag() {
+    var box = $('connDiag');
+    var body = $('connDiagBody');
+    if (!box || !body) return;
+    var lines = state.diagLines || [];
+    if (!lines.length) {
+      box.hidden = true;
+      box.open = false;
+      body.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    body.innerHTML = lines.map(function (l) {
+      return '<div class="msg ' + h(l.tone || '') + '">' + h(l.text) + '</div>';
+    }).join('');
+    box.open = true;
+  }
+
+  async function checkRequiredFiles(client) {
+    var checks = [
+      { path: 'shards.json', label: 'shards.json（分片注册表）' },
+      { path: 'pool.json', label: 'pool.json（默认分片账号池）' },
+      { path: '.github/workflows/workbuddy.yml', label: '.github/workflows/workbuddy.yml' },
+      { path: '.github/workflows/workbuddy-login.yml', label: '.github/workflows/workbuddy-login.yml' }
+    ];
+    if (state.shards) {
+      WB.shardList(state.shards).forEach(function (sh) {
+        var p = WB.poolRel(sh);
+        if (p !== 'pool.json' && !checks.some(function (c) { return c.path === p; })) {
+          checks.push({ path: p, label: p + '（分片 ' + sh.name + ' 账号池）' });
+        }
+      });
+    }
+    var results = await Promise.all(checks.map(function (c) {
+      return client.getFile(c.path).then(function (f) {
+        return { path: c.path, label: c.label, exists: !!(f && f.exists) };
+      }, function (e) {
+        return { path: c.path, label: c.label, exists: false, error: errText(e) };
+      });
+    }));
+    if (state.client !== client) return;
+    state.fileCheck = { branch: client.cfg.branch, results: results };
+    renderFileCheck();
+  }
+
+  function renderFileCheck() {
+    var box = $('fileCheckBox');
+    var body = $('fileCheckBody');
+    var sum = $('fileCheckSummary');
+    if (!box || !body) return;
+    var fc = state.fileCheck;
+    if (!fc) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    var missing = fc.results.filter(function (r) { return !r.exists; });
+    if (sum) sum.textContent = missing.length ? '（缺 ' + missing.length + ' 项）' : '（全部 ✓）';
+    body.innerHTML = fc.results.map(function (r) {
+      if (r.exists) return '<div class="msg ok">✓ ' + h(r.label) + '</div>';
+      return '<div class="msg bad">✗ ' + h(r.label) + ' 缺失：该文件不在分支 ' + h(fc.branch) + ' 上' +
+        (r.error ? '（' + h(r.error) + '）' : '') + '</div>';
+    }).join('');
+  }
+
+  async function loadRepoPicker() {
+    var wrap = $('repoPickWrap');
+    var sel = $('selMyRepo');
+    var patInput = $('inpPat');
+    if (!wrap || !sel || !patInput) return;
+    var token = patInput.value.trim();
+    if (!token || /\s/.test(token)) return;
+    try {
+      var list = await new WB.GhClient({
+        owner: state.cfg.owner,
+        repo: state.cfg.repo,
+        branch: state.cfg.branch,
+        upstreamRef: state.cfg.upstreamRef
+      }, token).listMyRepos();
+      if (!$('inpPat') || $('inpPat').value.trim() !== token) return; // 令牌已改，丢弃旧结果
+      state.repos = list;
+      if (!list.length) {
+        wrap.hidden = true;
+        return;
+      }
+      sel.innerHTML = '<option value="-1">从令牌可见仓库选择（' + list.length + ' 个）</option>' +
+        list.map(function (r, i) {
+          return '<option value="' + i + '">' + h(r.full_name || '') +
+            (r.private ? ' · 私有' : ' · 公开') + ' · 默认分支 ' + h(r.default_branch || 'main') + '</option>';
+        }).join('');
+      sel.value = '-1';
+      wrap.hidden = false;
+    } catch (e) {
+      /* 加载失败就静默隐藏，不阻塞手填 */
+      state.repos = [];
+      wrap.hidden = true;
     }
   }
 
@@ -976,6 +1220,11 @@
         state.pools[name] = WB.normalizePool(null);
         toast('分片已创建，但账号池初始化失败：' + errText(e) + '（可稍后重试添加账号）', 'warn');
       }
+      try {
+        await checkRequiredFiles(state.client);
+      } catch (e3) {
+        /* 文件检查失败不影响分片创建 */
+      }
       $('inpShardName').value = '';
       $('inpShardLabel').value = '';
       $('inpShardRunner').value = 'ubuntu-latest';
@@ -1028,6 +1277,11 @@
       delete state.pools[name];
       delete state.poolErrors[name];
       delete state.poolMissing[name];
+      try {
+        await checkRequiredFiles(state.client);
+      } catch (e3) {
+        /* 文件检查失败不影响分片删除 */
+      }
       toast(
         '分片 ' + name + ' 已移除' + (warnings.length ? '；部分文件删除失败：' + warnings.join('；') : ''),
         warnings.length ? 'warn' : 'ok'
@@ -1278,6 +1532,13 @@
   function renderConnected() {
     renderSummary();
 
+    var noticeEl = $('connNotice');
+    if (noticeEl) {
+      noticeEl.hidden = !state.notice;
+      noticeEl.textContent = state.notice || '';
+    }
+    renderFileCheck();
+
     var list = flattenAccounts();
     $('accountCount').textContent = list.length + ' 个';
     $('shardCount').textContent = WB.shardList(state.shards).length + ' 个';
@@ -1332,6 +1593,7 @@
     var msg = $('connMsg');
     msg.textContent = state.connError || '';
     msg.className = 'msg' + (state.connError ? ' bad' : '');
+    renderDiag();
   }
 
   function render() {
@@ -1438,6 +1700,21 @@
         }
       });
     }
+    var patInput = $('inpPat');
+    if (patInput) {
+      patInput.addEventListener('change', function () { loadRepoPicker(); });
+      patInput.addEventListener('blur', function () { loadRepoPicker(); });
+    }
+    var repoPick = $('selMyRepo');
+    if (repoPick) {
+      repoPick.addEventListener('change', function () {
+        var idx = parseInt(repoPick.value, 10);
+        var repo = (idx >= 0 && state.repos) ? state.repos[idx] : null;
+        if (!repo) return;
+        if ($('inpRepo')) $('inpRepo').value = repo.full_name || '';
+        if ($('inpBranch')) $('inpBranch').value = repo.default_branch || 'main';
+      });
+    }
     var runSel = $('selRunShard');
     if (runSel) {
       runSel.addEventListener('change', function () {
@@ -1485,7 +1762,7 @@
     var repoInput = $('inpRepo');
     if (repoInput) repoInput.value = state.cfg.owner + '/' + state.cfg.repo;
     var branchInput = $('inpBranch');
-    if (branchInput) branchInput.value = state.cfg.branch;
+    if (branchInput) branchInput.value = state.cfg.branchExplicit ? state.cfg.branch : '';
     bindEvents();
     registerServiceWorker();
 
