@@ -1,0 +1,21 @@
+# 本地敏感文件（绝不要提交）
+.env
+.env.*
+*.local.json
+data/
+config.json
+pool.json
+pools/
+last-run.json
+last-runs/
+# 本机验证时可能产生的凭据导出
+*.pat
+*.token
+gh_token
+# 编辑器/系统
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+node_modules/
