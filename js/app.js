@@ -1804,7 +1804,7 @@
     var shardCount = shards.length;
     var warnings = [];
     if (total > WB.DEFAULTS.maxAccountsTotal) {
-      warnings.push('账号数 ' + total + ' 超过建议上限 ' + WB.DEFAULTS.maxAccountsTotal + '（每分片 2 个 × 4 分片）；超出部分 Actions 分钟数可能不够');
+      warnings.push('账号数 ' + total + ' 超过建议上限 ' + WB.DEFAULTS.maxAccountsTotal + '（每分片 ' + WB.DEFAULTS.maxAccountsPerShard + ' 个 × ' + Math.ceil(WB.DEFAULTS.maxAccountsTotal / WB.DEFAULTS.maxAccountsPerShard) + ' 分片）；超出部分 Actions 分钟数可能不够');
     }
     if (shardCount > WB.DEFAULTS.maxShards) {
       warnings.push('分片数 ' + shardCount + ' 超过建议的 ' + WB.DEFAULTS.maxShards + ' 个；空分片的定时预检也会消耗 Actions 分钟');
