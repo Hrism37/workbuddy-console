@@ -278,6 +278,9 @@
       '        description: "上游版本（默认锁定 v74）"',
       '        required: false',
       '        default: "' + WB.DEFAULTS.upstreamRef + '"',
+      '  # 中控也可以用 repository_dispatch 触发（client_payload：force / upstream_ref）。',
+      '  repository_dispatch:',
+      '    types: [wbc-run]',
       '',
       'permissions:',
       '  contents: write',
@@ -296,7 +299,7 @@
       '      WORKBUDDY_MP_GAP: "45"',
       '      WORKBUDDY_TIMEOUT: "2700"',
       '      WORKBUDDY_SHARD: "' + name + '"',
-      "      WORKBUDDY_FORCE: ${{ inputs.force || 'false' }}",
+      "      WORKBUDDY_FORCE: ${{ inputs.force || github.event.client_payload.force || 'false' }}",
       '    steps:',
       '      - name: 拉取账号池与本仓库',
       '        uses: actions/checkout@v4',
@@ -310,7 +313,7 @@
       '        uses: actions/checkout@v4',
       '        with:',
       '          repository: L0NE-6/WorkBuddy-Daily',
-      "          ref: ${{ inputs.upstream_ref || vars.UPSTREAM_REF || '" + WB.DEFAULTS.upstreamRef + "' }}",
+      "          ref: ${{ inputs.upstream_ref || github.event.client_payload.upstream_ref || vars.UPSTREAM_REF || '" + WB.DEFAULTS.upstreamRef + "' }}",
       '          path: upstream',
       '          persist-credentials: false',
       '',
@@ -380,18 +383,25 @@
     if (status === 0) return '网络请求失败（请检查网络连接；离线时仅能查看外壳页面）';
     if (status === 401) return '令牌无效或已过期，请检查 GitHub PAT 是否正确、是否过期';
     if (status === 403) {
-      if (/rate limit/i.test(raw)) return '已触发 GitHub API 限流，请稍后再试（响应头会给出恢复时间）';
-      if (/resource not accessible/i.test(raw) || /permission/i.test(raw) || /scope/i.test(raw)) {
-        return '权限不足：需要对该私有仓库具备 Contents 读写；创建/更新工作流文件还需要 Workflows 读写；触发运行需要 Actions 读写';
+      if (/rate limit/i.test(raw)) {
+        return '已触发 GitHub API 限流，请稍后再试（响应头会给出恢复时间）' + (raw ? '（GitHub 原文：' + raw + '）' : '');
       }
-      return '访问被拒绝（HTTP 403）' + (raw ? '：' + raw : '');
+      return '权限不足（HTTP 403）：需要对该私有仓库具备 Contents 读写；创建/更新工作流文件还需要 Workflows 读写；触发运行需要 Actions 读写（或用 repository_dispatch）' +
+        '（GitHub 原文：' + (raw || '（空）') + '）';
     }
-    if (status === 404) return '找不到资源（仓库、分支或文件不存在，或令牌无权访问该私有仓库）';
+    if (status === 404) {
+      return '找不到资源（仓库、分支或文件不存在，或令牌无权访问该私有仓库）（GitHub 原文：' + (raw || '（空）') + '）';
+    }
     if (status === 409) return '内容冲突（文件已被其它操作修改），请重试';
     if (status === 422) return '请求被拒绝（HTTP 422）' + (raw ? '：' + raw : '，常见原因：文件已存在/缺少 sha、工作流未定义某个 input、分支保护');
     if (status === 429) return '请求过于频繁，请稍后再试';
     if (status >= 500) return 'GitHub 服务暂时不可用（HTTP ' + status + '），请稍后再试';
     return 'GitHub 请求失败（HTTP ' + status + '）' + (raw ? '：' + raw : '');
+  }
+
+  function errOf(e) {
+    if (!e) return '未知错误';
+    return e.message ? String(e.message) : String(e);
   }
 
   /* ------------------------------------------------------------------ *
@@ -629,6 +639,80 @@
     return true;
   };
 
+  /**
+   * 触发 repository_dispatch 事件（POST /repos/{o}/{r}/dispatches）。
+   * 工作流不存在该 event_type 时 GitHub 也会返回 204，不会报错——由调用方轮询确认是否出现新运行。
+   * fine-grained PAT 只需 Contents 写权限即可触发该端点，是 workflow_dispatch 403 时的回退通道。
+   */
+  GhClient.prototype.repositoryDispatch = async function (eventType, payload) {
+    await this.request('POST', this._url('/dispatches'), {
+      event_type: eventType,
+      client_payload: payload || {}
+    });
+    return true;
+  };
+
+  /**
+   * 触发失败时的权限探测（只读，结构化返回 status + 原始 message；不返回令牌内容）。
+   * - user:  GET /user（令牌账号）
+   * - repo:  GET /repos/{o}/{r}（含 permissions 的 pull/push/admin）
+   * - actions: GET /repos/{o}/{r}/actions/workflows?per_page=1（Actions 读）
+   */
+  GhClient.prototype.probePermissions = async function () {
+    var t = String(this.token || '');
+    var m = /^([A-Za-z]+(?:_[A-Za-z]+)*_)/.exec(t);
+    var out = {
+      token: { prefix: m ? m[1] : '', length: t.length },
+      user: null,
+      repo: null,
+      actions: null
+    };
+    async function probe(fn) {
+      try {
+        var data = await fn();
+        return { status: 200, ok: true, data: data || null, message: '', raw: '' };
+      } catch (e) {
+        return {
+          status: (e && e.status) || 0,
+          ok: false,
+          data: null,
+          message: errOf(e),
+          raw: e && e.data && e.data.message ? String(e.data.message) : ''
+        };
+      }
+    }
+    var self = this;
+    var me = await probe(function () { return self.getUser(); });
+    out.user = {
+      status: me.status,
+      ok: me.ok,
+      login: me.data && me.data.login ? String(me.data.login) : '',
+      message: me.message,
+      raw: me.raw
+    };
+    var repo = await probe(function () { return self.getRepo(); });
+    out.repo = {
+      status: repo.status,
+      ok: repo.ok,
+      full_name: repo.data && repo.data.full_name ? String(repo.data.full_name) : '',
+      private: !!(repo.data && repo.data.private),
+      permissions: (repo.data && repo.data.permissions) || null,
+      message: repo.message,
+      raw: repo.raw
+    };
+    var act = await probe(function () {
+      return self.request('GET', self._url('/actions/workflows?per_page=1'));
+    });
+    out.actions = {
+      status: act.status,
+      ok: act.ok,
+      total: act.data && typeof act.data.total_count === 'number' ? act.data.total_count : null,
+      message: act.message,
+      raw: act.raw
+    };
+    return out;
+  };
+
   /** 查询某个工作流最近一次运行（GET actions/workflows/{file}/runs） */
   GhClient.prototype.latestRun = async function (workflowFile) {
     var wf = encodeURIComponent(workflowFile);
@@ -649,6 +733,32 @@
       this._url('/actions/workflows/' + wf + '/runs?per_page=' + n)
     );
     return data && Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  };
+
+  /** 某次运行的 job 列表（GET actions/runs/{id}/jobs） */
+  GhClient.prototype.listRunJobs = async function (runId) {
+    var data = await this.request(
+      'GET',
+      this._url('/actions/runs/' + encodeURIComponent(String(runId)) + '/jobs')
+    );
+    return data && Array.isArray(data.jobs) ? data.jobs : [];
+  };
+
+  /** 某个 job 的日志纯文本（GET actions/jobs/{id}/logs，GitHub 会 302 到日志下载地址，fetch 自动跟随） */
+  GhClient.prototype.getJobLog = async function (jobId) {
+    var data = await this.request(
+      'GET',
+      this._url('/actions/jobs/' + encodeURIComponent(String(jobId)) + '/logs')
+    );
+    return typeof data === 'string' ? data : '';
+  };
+
+  /**
+   * 根据工作流文件选择 repository_dispatch 事件类型：
+   * 登录工作流（文件名含 login）→ wbc-login；签到工作流 → wbc-run。
+   */
+  WB.dispatchEventType = function (workflowFile) {
+    return /login/.test(String(workflowFile || '')) ? 'wbc-login' : 'wbc-run';
   };
 
   /**
