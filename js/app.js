@@ -48,9 +48,10 @@
     diagLines: [],
     fileCheck: null,
     repos: [],
-    sms: { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '', msgType: '', runUrl: '' },
+    sms: { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '', msgType: '', runUrl: '', resendAt: 0 },
     runMsg: '',
-    runMsgType: ''
+    runMsgType: '',
+    triggerDiag: null
   };
 
   /* ------------------------------------------------------------------ *
@@ -78,6 +79,7 @@
   }
 
   var toastTimer = null;
+  var resendTimer = null;
   function toast(message, type) {
     var el = $('toast');
     if (!el) return;
@@ -145,7 +147,8 @@
   }
 
   function clearSmsState() {
-    state.sms = { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '', msgType: '', runUrl: '' };
+    state.sms = { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '', msgType: '', runUrl: '', resendAt: 0 };
+    if (resendTimer) { clearInterval(resendTimer); resendTimer = null; }
   }
 
   function clearCreds(askConfirm) {
@@ -166,6 +169,7 @@
     state.notice = '';
     state.diagLines = [];
     state.fileCheck = null;
+    state.triggerDiag = null;
     state.repos = [];
     state.cfg.branchExplicit = false;
     state.runMsg = '';
@@ -453,6 +457,236 @@
     box.open = true;
   }
 
+  /* ------------------------------------------------------------------ *
+   * 触发工作流：workflow_dispatch 优先；403/404 自动回退 repository_dispatch
+   * （fine-grained PAT 没有 Actions 写权限时，repository_dispatch 只需 Contents 写）
+   * ------------------------------------------------------------------ */
+  var FALLBACK_NO_RUN_WAIT = 45000;
+
+  function tokenKindText(prefix) {
+    if (/^github_pat_/.test(prefix || '')) return 'fine-grained PAT';
+    if (/^ghp_/.test(prefix || '')) return 'classic PAT';
+    if (/^gh[ousr]_/.test(prefix || '')) return '其它 GitHub 令牌';
+    return '未知类型';
+  }
+
+  function triggerDiagLines(d) {
+    var lines = [];
+    var p = d.probe || null;
+    lines.push({ tone: 'bad', text: '触发目标：' + d.workflowFile + '（回退事件 ' + d.eventType + '）' });
+    if (p && p.token) {
+      lines.push({
+        tone: '',
+        text: '令牌类型：' + tokenKindText(p.token.prefix) + '（前缀 ' + (p.token.prefix || '无') + '，长度 ' + p.token.length + '；不显示令牌内容）'
+      });
+    }
+    if (p && p.user) {
+      if (p.user.ok) {
+        lines.push({ tone: 'ok', text: '令牌账号：' + (p.user.login || '（未知）') + '（GET /user → ' + p.user.status + '）' });
+      } else {
+        lines.push({ tone: 'bad', text: '令牌账号：GET /user 失败（HTTP ' + p.user.status + '）：' + (p.user.raw || p.user.message || '') });
+      }
+    }
+    if (p && p.repo) {
+      if (p.repo.ok) {
+        var perms = p.repo.permissions || {};
+        lines.push({
+          tone: 'ok',
+          text: '仓库 ' + (p.repo.full_name || '') + '：pull=' + (perms.pull === true) + '，push=' + (perms.push === true) +
+            '，admin=' + (perms.admin === true) + '（GET repo → ' + p.repo.status + '）'
+        });
+      } else {
+        lines.push({ tone: 'bad', text: '仓库读取：GET repo 失败（HTTP ' + p.repo.status + '）：' + (p.repo.raw || p.repo.message || '') });
+      }
+    }
+    if (p && p.actions) {
+      if (p.actions.ok) {
+        lines.push({
+          tone: 'ok',
+          text: 'Actions 读：可用（GET actions/workflows → ' + p.actions.status +
+            (p.actions.total !== null && p.actions.total !== undefined ? '，工作流数 ' + p.actions.total : '') + '）'
+        });
+      } else {
+        lines.push({ tone: 'bad', text: 'Actions 读：不可用（GET actions/workflows → ' + p.actions.status + '）：' + (p.actions.raw || p.actions.message || '') });
+      }
+    }
+    lines.push({ tone: 'bad', text: 'workflow_dispatch 原始报错：' + errText(d.first) });
+    lines.push({ tone: 'bad', text: 'repository_dispatch（' + d.eventType + '）原始报错：' + errText(d.second) });
+    var s1 = d.first && d.first.status;
+    var s2 = d.second && d.second.status;
+    var fine = !!(p && p.token && /^github_pat_/.test(p.token.prefix || ''));
+    var conclusion;
+    if (s1 === 404 && s2 === 404) {
+      conclusion = '两端点都 404 → 仓库名或令牌权限不对：确认 owner/name 正确，且令牌能看到该私有仓库';
+    } else if (s2 === 401) {
+      conclusion = '令牌无效或已过期（401）→ 请重新创建 PAT 后再试';
+    } else if (s1 === 403 && s2 === 403) {
+      conclusion = '两者都 403 → 需要 Contents 读写' +
+        (fine ? '（fine-grained PAT：Repository access 选中该仓库，把 Contents 设为 Read and write）' : '（classic PAT：需要 repo（私有仓库）scope）');
+    } else if (s2 === 403) {
+      conclusion = 'repository_dispatch 也 403 → 需要 Contents 读写' +
+        (fine ? '（fine-grained PAT：把该仓库的 Contents 设为 Read and write）' : '（classic PAT：需要 repo（私有仓库）scope）');
+    } else if (s2 === 404) {
+      conclusion = 'repository_dispatch 也 404 → 需要 Contents 读写，并确认仓库名正确';
+    } else {
+      conclusion = '两端点均失败（workflow_dispatch HTTP ' + s1 + '，repository_dispatch HTTP ' + s2 + '）→ 先确保有 Contents 读写';
+    }
+    if (p && p.actions && !p.actions.ok && p.actions.status === 403) {
+      conclusion += '；另外 Actions 读被拒（403），查看运行记录需要在令牌里加 Actions: Read';
+    }
+    lines.push({ tone: 'warn', text: '结论：' + conclusion });
+    return lines;
+  }
+
+  function renderTriggerDiag() {
+    var box = $('triggerDiagBox');
+    var body = $('triggerDiagBody');
+    if (!box || !body) return;
+    var d = state.triggerDiag;
+    if (!d) {
+      box.hidden = true;
+      box.open = false;
+      body.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    body.innerHTML = triggerDiagLines(d).map(function (l) {
+      return '<div class="msg ' + h(l.tone || '') + '">' + h(l.text) + '</div>';
+    }).join('');
+    box.open = true;
+  }
+
+  /**
+   * 触发工作流：
+   * 1) 先 POST actions/workflows/{file}/dispatches（workflow_dispatch）；
+   * 2) 若返回 403/404，自动回退 POST /dispatches（repository_dispatch，事件 wbc-login / wbc-run）；
+   * 3) 回退也失败时，探测权限并把两处原始报错保存在 state.triggerDiag 里展示。
+   * 返回 { workflowFile, via: 'workflow_dispatch' | 'repository_dispatch', eventType }。
+   */
+  async function triggerWorkflow(workflowFile, inputs) {
+    var client = state.client;
+    if (!client) throw new Error('连接已断开，请重新连接');
+    state.triggerDiag = null;
+    renderTriggerDiag();
+    var firstErr = null;
+    try {
+      await client.dispatchWorkflow(workflowFile, inputs);
+      return { workflowFile: workflowFile, via: 'workflow_dispatch', eventType: '' };
+    } catch (e) {
+      firstErr = e;
+      if (!(e && (e.status === 403 || e.status === 404))) throw e;
+    }
+    var eventType = WB.dispatchEventType(workflowFile);
+    var secondErr = null;
+    try {
+      await client.repositoryDispatch(eventType, inputs);
+    } catch (e2) {
+      secondErr = e2;
+    }
+    if (!secondErr) {
+      return { workflowFile: workflowFile, via: 'repository_dispatch', eventType: eventType };
+    }
+    var probe = null;
+    try { probe = await client.probePermissions(); } catch (e3) { probe = null; }
+    state.triggerDiag = {
+      workflowFile: workflowFile,
+      eventType: eventType,
+      first: firstErr,
+      second: secondErr,
+      probe: probe
+    };
+    renderTriggerDiag();
+    var err = new Error(
+      '触发 GitHub Actions 失败：workflow_dispatch 报错「' + errText(firstErr) + '」；自动回退 repository_dispatch（' +
+      eventType + '）也失败「' + errText(secondErr) + '」。详见下方「触发诊断」'
+    );
+    err.triggerDiag = state.triggerDiag;
+    throw err;
+  }
+
+  function noListenerMessage(workflowFile, eventType, path) {
+    return '已用 repository_dispatch 触发，但仓库里没有工作流监听 ' + eventType + '，需要先更新私有仓库的工作流（在 ' +
+      (path || ('.github/workflows/' + workflowFile)) + ' 的 on: 下加入 repository_dispatch: types: [' + eventType + ']）';
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 读取失败运行的真实原因：只抓关键那一行，绝不整段粘贴日志
+   * ------------------------------------------------------------------ */
+  var SMS_FAIL_TIP = '上一次发送可能其实已成功，若已收到短信可直接填写验证码提交。';
+  var REASON_PRIMARY = /(验证码发送失败：|添加账号失败：|登录失败：|手机号格式不正确：|未知 ACTION：|WB[_:])/;
+  var REASON_SECONDARY = /(验证码已发送|登录成功：)/;
+
+  function sanitizeLogLine(line) {
+    var s = String(line || '').replace(/\r/g, '').trim();
+    // 去掉 Actions 行首时间戳，去掉可能的敏感令牌形态
+    s = s.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s*/, '');
+    s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]+/g, '[已隐藏]');
+    s = s.replace(/\bgithub_pat_[A-Za-z0-9_]+/g, '[已隐藏]');
+    if (s.length > 300) s = s.slice(0, 300) + '…';
+    return s;
+  }
+
+  function extractRunFailureReason(logText) {
+    var text = String(logText || '');
+    if (!text) return '';
+    var lines = text.split(/\r?\n/);
+    var i;
+    // 先找明确的失败原因行，再退而找结果行
+    for (i = 0; i < lines.length; i++) {
+      if (REASON_PRIMARY.test(lines[i])) return sanitizeLogLine(lines[i]);
+    }
+    for (i = 0; i < lines.length; i++) {
+      if (REASON_SECONDARY.test(lines[i])) return sanitizeLogLine(lines[i]);
+    }
+    return '';
+  }
+
+  /**
+   * 运行失败时读取该 run 的失败 job 日志，返回匹配到的那一行（读不到返回 ''）。
+   * GET actions/runs/{id}/jobs → 取 conclusion 非 success 的 job → GET actions/jobs/{id}/logs。
+   */
+  async function fetchRunFailureReason(client, run) {
+    if (!client || !run || !run.id) return '';
+    var jobs = [];
+    try {
+      jobs = await client.listRunJobs(run.id);
+    } catch (e) {
+      jobs = [];
+    }
+    if (!Array.isArray(jobs) || !jobs.length) return '';
+    var failed = jobs.filter(function (j) {
+      return j && j.id && j.conclusion && j.conclusion !== 'success' && j.conclusion !== 'skipped';
+    });
+    var ordered = failed.length ? failed : jobs.filter(function (j) { return j && j.id; });
+    for (var i = 0; i < ordered.length; i++) {
+      try {
+        var log = await client.getJobLog(ordered[i].id);
+        var reason = extractRunFailureReason(log);
+        if (reason) return reason;
+      } catch (e2) { /* 单个 job 日志读不到就试下一个 */ }
+    }
+    return '';
+  }
+
+  function startResendCountdown() {
+    if (resendTimer) {
+      clearInterval(resendTimer);
+      resendTimer = null;
+    }
+    renderSms();
+    resendTimer = setInterval(function () {
+      var sms = state.sms;
+      if (!sms || !sms.resendAt || Date.now() >= sms.resendAt) {
+        clearInterval(resendTimer);
+        resendTimer = null;
+        if (sms) sms.resendAt = 0;
+        renderSms();
+        return;
+      }
+      renderSms();
+    }, 1000);
+  }
+
   async function checkRequiredFiles(client) {
     var checks = [
       { path: 'shards.json', label: 'shards.json（分片注册表）' },
@@ -733,10 +967,15 @@
         prevId = prev ? prev.id : null;
       } catch (e) { /* 只用于区分新旧运行，失败不影响触发 */ }
       var startedAt = Date.now();
+      // GitHub 的 created_at 只精确到秒，向下取整避免“同一秒创建的运行”被漏掉
+      var startedSec = Math.floor(startedAt / 1000) * 1000;
       onProgress(null);
-      await client.dispatchWorkflow(LOGIN_WORKFLOW, inputs);
+      var trigger = await triggerWorkflow(LOGIN_WORKFLOW, inputs);
+      var via = trigger.via;
+      var eventType = trigger.eventType || '';
       var deadline = startedAt + POLL_LIMIT;
       var found = null;
+      var foundFresh = false;
       while (Date.now() < deadline) {
         await sleep(POLL_INTERVAL);
         if (state.client !== client) throw new Error('连接已断开，请重新连接后查看结果');
@@ -747,14 +986,38 @@
           list = null;
         }
         if (list) {
+          var fresh = [];
+          var recent = [];
           for (var i = 0; i < list.length; i++) {
             var r = list[i];
             if (!r || r.id === prevId) continue;
             var created = Date.parse(r.created_at || '') || 0;
-            if (created >= startedAt - 120000) { found = r; break; }
+            if (created >= startedSec) fresh.push(r);
+            else if (created >= startedAt - 120000) recent.push(r);
           }
-          if (found && found.status === 'completed') return found;
+          // 优先“本次触发”：created_at ≥ startedAt 的运行里取最早的一条
+          if (fresh.length) {
+            fresh.sort(function (a, b) {
+              return ((Date.parse(a.created_at || '') || 0) - (Date.parse(b.created_at || '') || 0)) ||
+                ((a.id || 0) - (b.id || 0));
+            });
+            found = fresh[0];
+            foundFresh = true;
+          } else if (!found && recent.length) {
+            // 退回 −120s 窗口：取 120 秒内最新的一条
+            recent.sort(function (a, b) {
+              return ((Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0)) ||
+                ((b.id || 0) - (a.id || 0));
+            });
+            found = recent[0];
+          }
+          if (found && foundFresh && found.status === 'completed') return found;
           onProgress(found);
+          if (!fresh.length && via === 'repository_dispatch' && Date.now() - startedAt >= FALLBACK_NO_RUN_WAIT) {
+            var noRun = new Error(noListenerMessage(LOGIN_WORKFLOW, eventType, LOGIN_WORKFLOW_PATH));
+            noRun.listenMissing = true;
+            throw noRun;
+          }
         }
       }
       var err = new Error('等待 GitHub Actions 结果超时');
@@ -766,7 +1029,8 @@
 
   function smsFail(msg, type, runUrl) {
     state.sms.stage = 'failed';
-    state.sms.sent = false;
+    // 不清空 sms.sent，也不禁用验证码输入框：上一次发送可能其实已成功，
+    // 用户手里可能还有 5 分钟内有效的验证码，必须允许直接填写提交。
     state.sms.msg = msg;
     state.sms.msgType = type || 'bad';
     state.sms.runUrl = runUrl || '';
@@ -815,7 +1079,8 @@
           sms.msg = '等待结果超时。若手机已收到验证码，可直接输入验证码并点「添加账号」；否则请稍后重试。';
           sms.msgType = 'warn';
           sms.runUrl = e.run && e.run.html_url ? e.run.html_url : '';
-          renderSms();
+          sms.resendAt = Date.now() + 60000;
+          startResendCountdown();
           return;
         }
         smsFail('发送验证码失败：' + errText(e));
@@ -828,15 +1093,29 @@
         sms.msg = '验证码已发送（5 分钟内有效），请输入短信验证码。';
         sms.msgType = 'ok';
         sms.runUrl = '';
-        renderSms();
+        // 成功发送后冷却 60 秒，避免立刻再点触发 WorkBuddy 官方限流
+        sms.resendAt = Date.now() + 60000;
+        startResendCountdown();
         var codeEl = $('inpCode');
         if (codeEl) codeEl.focus();
       } else {
-        smsFail(
-          '发送验证码失败：' + runFailText(run) + '。常见原因：发送太频繁、手机号不可用，或登录工作流未正确配置。',
-          'bad',
-          run.html_url || ''
-        );
+        var sendReason = await fetchRunFailureReason(state.client, run);
+        var tooFrequent = /发送太频繁/.test(sendReason);
+        var sendMsg = '发送验证码失败：' + runFailText(run) + '。';
+        if (sendReason) {
+          sendMsg += '失败原因：' + sendReason + '。';
+          if (tooFrequent) {
+            sendMsg += 'WorkBuddy 官方接口限流：上一次其实已经发送成功，请先看短信；等 1–2 分钟再试，只点一次。';
+          }
+        } else {
+          sendMsg += '常见原因：发送太频繁、手机号不可用，或登录工作流未正确配置。';
+        }
+        sendMsg += SMS_FAIL_TIP;
+        smsFail(sendMsg, 'bad', run.html_url || '');
+        if (tooFrequent) {
+          sms.resendAt = Date.now() + 60000;
+          startResendCountdown();
+        }
       }
     });
   }
@@ -851,7 +1130,11 @@
 
       if (!WB.isPhone(phone)) return smsFail('请输入正确的 11 位手机号');
       if (!/^\d{4,8}$/.test(code)) return smsFail('请输入 4–8 位数字验证码');
-      if (!sms.sent || sms.phone !== phone) return smsFail('请先点「获取验证码」，收到短信后再添加账号');
+      // 放宽：发送失败后仍允许直接填写验证码提交（上一次可能其实已发送成功）。
+      // 只有手机号和最近一次发送的手机号不一致时才要求重新获取。
+      if (sms.phone && sms.phone !== phone) {
+        return smsFail('手机号已更改，请先点「获取验证码」，收到短信后再提交');
+      }
       if (!state.shards.shards[shardName]) return smsFail('分片不存在：' + shardName);
 
       sms.stage = 'logging';
@@ -882,7 +1165,8 @@
       }
 
       if (run.conclusion === 'success') {
-        state.sms = { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '账号已添加。', msgType: 'ok', runUrl: '' };
+        state.sms = { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '账号已添加。', msgType: 'ok', runUrl: '', resendAt: 0 };
+        if (resendTimer) { clearInterval(resendTimer); resendTimer = null; }
         $('inpCode').value = '';
         $('inpPhone').value = '';
         $('inpLabel').value = '';
@@ -894,11 +1178,17 @@
         }
         toast('账号已添加', 'ok');
       } else {
-        smsFail(
-          '添加账号失败：' + runFailText(run) + '。常见原因：验证码错误或已过期（5 分钟有效）、分片已满、或写入冲突。请重新「获取验证码」后再试。',
-          'bad',
-          run.html_url || ''
-        );
+        var loginReason = await fetchRunFailureReason(state.client, run);
+        var loginMsg = '添加账号失败：' + runFailText(run) + '。';
+        if (loginReason) {
+          loginMsg += '失败原因：' + loginReason + '。';
+          if (/验证码/.test(loginReason) && /(错误|过期|不正确)/.test(loginReason)) {
+            loginMsg += '请重新「获取验证码」获取新的验证码后再试。';
+          }
+        } else {
+          loginMsg += '常见原因：验证码错误或已过期（5 分钟有效）、分片已满、或写入冲突。请重新「获取验证码」后再试。';
+        }
+        smsFail(loginMsg, 'bad', run.html_url || '');
       }
     });
   }
@@ -1310,8 +1600,69 @@
       var forceEl = $('chkRunForce');
       var force = !!(forceEl && forceEl.checked);
       var inputs = WB.buildDispatchInputs(sh, force, state.cfg.upstreamRef);
-      await state.client.dispatchWorkflow(WB.workflowOf(sh), inputs);
-      setRunMsg('已触发分片「' + (sh.label || name) + '」的签到' + (force ? '（强制全部）' : '（仅今日未签）') + '，可在 GitHub Actions 查看结果。', 'ok');
+      var client = state.client;
+      var wf = WB.workflowOf(sh);
+      var startedAt = Date.now();
+      var startedSec = Math.floor(startedAt / 1000) * 1000;
+      var prevId = null;
+      try {
+        var prev = await client.latestRun(wf);
+        prevId = prev ? prev.id : null;
+      } catch (e) { /* 只用于区分新旧运行，失败不影响触发 */ }
+      var trigger = await triggerWorkflow(wf, inputs);
+      if (trigger.via === 'repository_dispatch') {
+        setRunMsg('已用 repository_dispatch 触发，正在确认仓库里是否有工作流监听 ' + trigger.eventType + '…', 'warn');
+      }
+      // 确认本次触发的新运行（created_at ≥ startedAt 的最早一条），最多等 45 秒
+      var found = null;
+      while (Date.now() - startedAt < FALLBACK_NO_RUN_WAIT) {
+        await sleep(POLL_INTERVAL);
+        if (state.client !== client) throw new Error('连接已断开，请重新连接后查看结果');
+        var list = null;
+        try {
+          list = await client.listRuns(wf, 8);
+        } catch (e2) {
+          list = null;
+        }
+        if (!list) continue;
+        var fresh = [];
+        for (var i = 0; i < list.length; i++) {
+          var r = list[i];
+          if (!r || r.id === prevId) continue;
+          var created = Date.parse(r.created_at || '') || 0;
+          if (created >= startedSec) fresh.push(r);
+        }
+        if (fresh.length) {
+          fresh.sort(function (a, b) {
+            return ((Date.parse(a.created_at || '') || 0) - (Date.parse(b.created_at || '') || 0)) ||
+              ((a.id || 0) - (b.id || 0));
+          });
+          found = fresh[0];
+          break;
+        }
+      }
+      if (!found) {
+        if (trigger.via === 'repository_dispatch') throw new Error(noListenerMessage(wf, trigger.eventType));
+        throw new Error('已触发，但在 45 秒内没有确认到新的运行；请到 GitHub Actions 页面查看（可能仍在排队或被限流）');
+      }
+      if (found.status === 'completed' && found.conclusion && found.conclusion !== 'success' &&
+          found.conclusion !== 'neutral' && found.conclusion !== 'skipped') {
+        var reason = await fetchRunFailureReason(client, found);
+        setRunMsg(
+          '分片「' + (sh.label || name) + '」运行失败（' + runFailText(found) + '）' +
+            (reason ? '。失败原因：' + reason : '。常见原因：令牌失效、分片已满或账号池写入冲突，请到 GitHub Actions 查看。'),
+          'bad'
+        );
+        toast('运行失败', 'bad');
+        return;
+      }
+      setRunMsg(
+        '已触发分片「' + (sh.label || name) + '」的签到' + (force ? '（强制全部）' : '（仅今日未签）') +
+          (trigger.via === 'repository_dispatch' ? '（经 repository_dispatch 回退）' : '') +
+          (found.status === 'completed' ? '，已完成' : (found.status === 'in_progress' ? '，运行中' : '，排队中')) +
+          '，可在 GitHub Actions 查看结果。',
+        'ok'
+      );
       toast('已触发运行', 'ok');
     });
   }
@@ -1508,15 +1859,21 @@
     var busy = state.busy;
     var sending = sms.stage === 'sending';
     var logging = sms.stage === 'logging';
-    btnSend.disabled = busy;
-    btnSend.textContent = sending ? '正在发送…' : (sms.sent ? '重新获取验证码' : '获取验证码');
+    var waitSec = sms.resendAt ? Math.ceil((sms.resendAt - Date.now()) / 1000) : 0;
+    var cooling = waitSec > 0;
+    // 发送失败时也允许手动填写验证码（上一次发送可能其实已成功）
+    var allowCode = sms.sent || sms.stage === 'failed';
+    btnSend.disabled = busy || cooling;
+    btnSend.textContent = cooling
+      ? '重新获取验证码（' + waitSec + ' 秒）'
+      : (sending ? '正在发送…' : (sms.sent ? '重新获取验证码' : '获取验证码'));
     var btnLogin = $('btnLogin');
     if (btnLogin) {
-      btnLogin.disabled = busy || !sms.sent;
+      btnLogin.disabled = busy || !allowCode;
       btnLogin.textContent = logging ? '正在验证并添加…' : '添加账号';
     }
     var inpCode = $('inpCode');
-    if (inpCode) inpCode.disabled = !sms.sent;
+    if (inpCode) inpCode.disabled = !allowCode;
     var msgEl = $('smsMsg');
     if (msgEl) {
       var html = h(sms.msg || '');
@@ -1538,6 +1895,7 @@
       noticeEl.textContent = state.notice || '';
     }
     renderFileCheck();
+    renderTriggerDiag();
 
     var list = flattenAccounts();
     $('accountCount').textContent = list.length + ' 个';
