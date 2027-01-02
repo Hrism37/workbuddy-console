@@ -821,12 +821,48 @@
       if (!acc) throw new Error('账号不存在，请刷新');
       if ((acc.enabled !== false) === enabled) return;
       var tag = WB.accountTag(key, acc);
+      var wasSkipped = !!acc.autoSkipped;
       await accountOp(
         shardName,
         key,
-        function (a) { a.enabled = !!enabled; },
+        function (a) {
+          a.enabled = !!enabled;
+          if (enabled) {
+            // 重新启用即视为恢复：清空失败计数与自动跳过标记
+            delete a.autoSkipped;
+            delete a.autoSkippedAt;
+            delete a.autoSkipReason;
+            delete a.failStreak;
+            delete a.lastFailDate;
+            delete a.lastFailReason;
+          }
+        },
         'chore: ' + (enabled ? '启用' : '停用') + '账号 ' + tag,
-        enabled ? '账号已启用' : '账号已停用'
+        enabled ? (wasSkipped ? '账号已重新启用，失败计数已清空' : '账号已启用') : '账号已停用'
+      );
+    });
+  }
+
+  function resumeAccount(shardName, key) {
+    return withBusy(async function () {
+      var pool = state.pools[shardName] || WB.normalizePool(null);
+      var acc = pool.accounts[key];
+      if (!acc) throw new Error('账号不存在，请刷新');
+      var tag = WB.accountTag(key, acc);
+      await accountOp(
+        shardName,
+        key,
+        function (a) {
+          a.enabled = true;
+          delete a.autoSkipped;
+          delete a.autoSkippedAt;
+          delete a.autoSkipReason;
+          delete a.failStreak;
+          delete a.lastFailDate;
+          delete a.lastFailReason;
+        },
+        'chore: 恢复自动跳过的账号 ' + tag,
+        '账号已恢复，失败计数已清空'
       );
     });
   }
@@ -1738,9 +1774,16 @@
                 ? '<span class="tag ok">今日已签</span>'
                 : '<span class="tag dim">今日未签</span>') +
               (acc.rt ? '' : '<span class="tag bad">缺少令牌</span>') +
+              (acc.autoSkipped
+                ? '<span class="tag bad">已自动跳过' +
+                    (acc.failStreak ? '·连续失败' + h(String(acc.failStreak)) + '天' : '') + '</span>'
+                : (acc.failStreak
+                    ? '<span class="tag dim">连续失败' + h(String(acc.failStreak)) + '天</span>'
+                    : '')) +
             '</div>' +
             '<div class="acc-sub">分片 ' + h(sh.label || sh.name) +
-              (acc.lastSuccessDate ? ' · 最近成功 ' + h(acc.lastSuccessDate) : '') + '</div>' +
+              (acc.lastSuccessDate ? ' · 最近成功 ' + h(acc.lastSuccessDate) : '') +
+              (acc.lastFailDate ? ' · 最近失败 ' + h(acc.lastFailDate) : '') + '</div>' +
           '</div>' +
           '<label class="toggle"><input type="checkbox" data-action="toggle-account" data-key="' + safeKey +
             '" data-shard="' + safeShard + '"' + (enabled ? ' checked' : '') + '><span>' +
@@ -1757,6 +1800,10 @@
         '<div class="acc-foot">' +
           '<select data-action="move-account" data-key="' + safeKey + '" data-shard="' + safeShard +
             '" aria-label="移动账号到其它分片">' + shardOpts + '</select>' +
+          (acc.autoSkipped
+            ? '<button type="button" class="btn small" data-action="resume-account" data-key="' + safeKey +
+              '" data-shard="' + safeShard + '">恢复重试</button>'
+            : '') +
           '<button type="button" class="btn danger small" data-action="delete-account" data-key="' + safeKey +
             '" data-shard="' + safeShard + '">删除</button>' +
         '</div>' +
@@ -1990,6 +2037,9 @@
     } else if (action === 'delete-account') {
       if (!key) return;
       deleteAccount(shard, key);
+    } else if (action === 'resume-account') {
+      if (!key) return;
+      resumeAccount(shard, key);
     } else if (action === 'rename-shard') {
       renameShard(shard);
     } else if (action === 'edit-runner') {
