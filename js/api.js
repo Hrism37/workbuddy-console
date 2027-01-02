@@ -300,7 +300,7 @@
       '      TZ: Asia/Shanghai',
       '      WORKBUDDY_NOTIFY: "0"',
       '      WORKBUDDY_MP_GAP: "45"',
-      '      WORKBUDDY_TIMEOUT: "5400"',
+      '      WORKBUDDY_TIMEOUT: "1800"',
       '      WORKBUDDY_SHARD: "' + name + '"',
       "      WORKBUDDY_FORCE: ${{ inputs.force || github.event.client_payload.force || 'false' }}",
       '      WORKFLOW_SHARD: "' + name + '"',
