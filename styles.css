@@ -676,3 +676,60 @@ textarea:disabled {
 #connDiagBody .msg:first-child,
 #fileCheckBody .msg:first-child,
 #triggerDiagBody .msg:first-child { margin-top: 0; }
+
+/* ---------- 增量：浏览器授权登录（v11） ---------- */
+.browser-auth {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  margin-top: 14px;
+}
+
+.browser-qr {
+  flex: 0 0 auto;
+  width: 200px;
+  min-height: 200px;
+  padding: 8px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #fff;
+  border-radius: 10px;
+}
+
+.browser-qr canvas {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.browser-auth-col {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.browser-url {
+  margin: 8px 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.browser-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.browser-finish-row {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+@media (max-width: 520px) {
+  .browser-auth { flex-direction: column; align-items: stretch; }
+  .browser-qr { align-self: center; }
+}
