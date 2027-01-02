@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-build="v10">
+<html lang="zh-CN" data-build="v11">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -14,7 +14,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=10">
+<link rel="stylesheet" href="styles.css?v=11">
 </head>
 <body>
 
@@ -67,7 +67,7 @@
       <p class="hint">GitHub REST API 支持浏览器直接调用；若提示网络失败，请检查手机网络。</p>
     </form>
 
-    <p class="foot-note">build v10 · 开源 MIT · 纯静态 PWA · 无后台进程 · 无追踪</p>
+    <p class="foot-note">build v11 · 开源 MIT · 纯静态 PWA · 无后台进程 · 无追踪</p>
   </section>
 
   <!-- ============ 已连接：主界面 ============ -->
@@ -119,6 +119,41 @@
             <p id="advMsg" class="msg" role="status"></p>
           </form>
         </details>
+      </div>
+    </section>
+
+    <!-- ①b 浏览器授权登录：官方页面扫码/点链接（不发短信） -->
+    <section class="section" aria-label="浏览器授权登录">
+      <div class="section-head"><h2>浏览器授权登录</h2></div>
+      <div class="card form">
+        <p class="hint">在 WorkBuddy 官方授权页完成登录（手机扫码或电脑打开链接），不需要短信验证码；授权成功后由 GitHub Actions 写入账号池。</p>
+        <form id="browserForm" autocomplete="off" novalidate>
+          <label for="inpBrowserShard">所属分片</label>
+          <select id="inpBrowserShard"></select>
+          <label for="inpBrowserLabel">备注（可选）</label>
+          <input id="inpBrowserLabel" name="browserLabel" type="text" maxlength="40" autocomplete="off" placeholder="例如：主号">
+          <button id="btnBrowserStart" class="btn primary block" type="submit">生成授权链接</button>
+          <p id="browserMsg" class="msg" role="status" aria-live="polite"></p>
+        </form>
+        <div id="browserLinkWrap" hidden>
+          <div class="browser-auth">
+            <div id="browserQrWrap" class="browser-qr" aria-label="授权二维码"></div>
+            <div class="browser-auth-col">
+              <p class="hint">手机扫码，或复制链接在电脑浏览器打开：</p>
+              <p class="browser-url"><a id="browserLink" class="link" target="_blank" rel="noopener noreferrer" href="#"></a></p>
+              <div class="browser-actions">
+                <button id="btnBrowserCopy" class="btn ghost small" type="button">复制链接</button>
+                <button id="btnBrowserOpen" class="btn ghost small" type="button">打开链接</button>
+              </div>
+              <p id="browserExpiry" class="hint"></p>
+            </div>
+          </div>
+          <div class="browser-actions browser-finish-row">
+            <button id="btnBrowserFinish" class="btn primary" type="button">我已完成授权</button>
+            <button id="btnBrowserCancel" class="btn ghost" type="button">取消这次授权</button>
+          </div>
+          <p class="hint">完成官方授权后点「我已完成授权」，确认过程约 1 分钟；期间请不要关闭页面。</p>
+        </div>
       </div>
     </section>
 
@@ -176,11 +211,11 @@
 
       <details class="card collapsible">
         <summary>安全说明</summary>
-        <p class="hint">① PAT 只存本机 localStorage，不写入仓库、提交或日志。<br>② 账号池含 refresh_token：仓库必须保持私有，勿把 pool.json / pools/*.json 贴到别处。<br>③ 添加账号时验证码为 5 分钟短命码，作为 Actions 输入仅在你的私有仓库运行记录中可见；refresh_token 只写入账号池，不进入输入或日志。<br>④ 本应用无服务端、不收集数据、不使用后台同步/周期同步/推送，Service Worker 只缓存页面外壳。</p>
+        <p class="hint">① PAT 只存本机 localStorage，不写入仓库、提交或日志。<br>② 账号池含 refresh_token：仓库必须保持私有，勿把 pool.json / pools/*.json 贴到别处。<br>③ 添加账号时验证码为 5 分钟短命码，作为 Actions 输入仅在你的私有仓库运行记录中可见；refresh_token 只写入账号池，不进入输入或日志。<br>④ 浏览器授权链接只写入私有仓库的 login-session.json（5 分钟有效、不含任何令牌），不打印到 Actions 日志；授权完成后立即清除链接并删除会话文件。<br>⑤ 本应用无服务端、不收集数据、不使用后台同步/周期同步/推送，Service Worker 只缓存页面外壳。</p>
       </details>
     </section>
 
-    <footer class="foot-note">WorkBuddy 中控 · build v10 · MIT License · PWA 外壳可离线，数据需联网直连 GitHub</footer>
+    <footer class="foot-note">WorkBuddy 中控 · build v11 · MIT License · PWA 外壳可离线，数据需联网直连 GitHub</footer>
   </section>
 </main>
 
@@ -190,7 +225,8 @@
   <p class="noscript">需要启用 JavaScript 才能使用 WorkBuddy 中控。</p>
 </noscript>
 
-<script src="js/api.js?v=10"></script>
-<script src="js/app.js?v=10"></script>
+<script src="js/qrcode.js?v=11"></script>
+<script src="js/api.js?v=11"></script>
+<script src="js/app.js?v=11"></script>
 </body>
 </html>
