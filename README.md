@@ -1,12 +1,12 @@
 # WorkBuddy 中控（WorkBuddy Console）
 
-一个开源的 **可安装 PWA 中控面板**，用来管理你自己的私有 `workbuddy-auto` 仓库里的 WorkBuddy 自动签到：手机号 + 验证码两步添加账号、账号池管理、分片（服务器）管理、触发签到。
+一个开源的 **可安装 PWA 中控面板**，用来管理你自己的私有 `workbuddy-auto` 仓库里的 WorkBuddy 自动签到：手机号 + 验证码或浏览器扫码授权添加账号、账号池管理、分片（服务器）管理、触发签到。
 
 - **纯前端**：vanilla JavaScript，无框架、无构建步骤、无后台常驻进程。
 - **浏览器直连 GitHub**：账号池、分片、workflow 的读写全部通过 GitHub REST API 完成，不经过任何第三方服务器。
 - **按需占用**：打开网页或安装到桌面才占用内存，关闭页面即释放；Service Worker 只缓存页面外壳，**不使用**后台同步（background sync）、周期同步（periodic sync）或推送订阅（push）。
 - **移动端友好**：单列布局、大按钮、中文界面，适合在手机上操作。
-- **极简界面**：① 添加账号 ② 账号列表 ③ 分片 / 服务器 ④ 立即运行；高级功能（粘贴令牌导入、upstream_ref、安全说明）默认折叠。
+- **极简界面**：① 添加账号（验证码 / 浏览器扫码授权） ② 账号列表 ③ 分片 / 服务器 ④ 立即运行；高级功能（粘贴令牌导入、upstream_ref、安全说明）默认折叠。
 
 在线地址（GitHub Pages）：<https://hrism37.github.io/workbuddy-console/>
 
@@ -20,6 +20,7 @@
 | --- | --- |
 | 连接 | 粘贴自己的 GitHub PAT（fine-grained）+ 仓库 `owner/name`（默认 `Hrism37/workbuddy-auto`）+ 分支（默认 `main`）。连接时校验仓库可访问且为**私有**。 |
 | 添加账号 | 两步极简：填手机号、选分片（显示 `当前数/2`）、可选备注 →「获取验证码」→ 输入短信验证码 →「添加账号」。登录在私有仓库的 GitHub Actions 里完成，成功后账号出现在列表。 |
+| 浏览器授权登录 | 选分片、可选备注 →「生成授权链接」→ 手机扫码或电脑打开链接，在 WorkBuddy 官方页面完成授权 → 点「我已完成授权」。授权链接与二维码由中控在本地生成/展示，仅写入私有仓库的 `login-session.json`（5 分钟有效、不含令牌），Actions 确认后把令牌写入账号池并清除会话。 |
 | 账号列表 | 脱敏手机号（`前3****后4`）、今日已签徽章、连续失败 / 已自动跳过徽章与「恢复重试」、模式切换（安全 / 高收益）、启用开关、移动分片、删除。 |
 | 分片 / 服务器 | 列出分片（账号数/2、运行器）；新建分片（写 `shards.json` + `pools/<name>.json` + `.github/workflows/workbuddy-shard-<name>.yml`）；改名（显示名称）、启用/停用、删除；编辑运行器标签（`ubuntu-latest` 或 `self-hosted, <标签>`）。 |
 | 立即运行 | 选择分片 + 可选「强制全部」→ 先尝试启用工作流（分片每日签完会自我停用），再 dispatch（`force` / `upstream_ref`，默认分片另传 `shard` / `runner`）；若仍因刚停用被拒，会稍后重新启用并重试一次。 |
@@ -35,19 +36,21 @@
 
 ---
 
-## 短信登录为什么要走 GitHub Actions
+## 登录（短信 / 浏览器授权）为什么要走 GitHub Actions
 
 浏览器**不能**直连 WorkBuddy 登录接口：`https://www.workbuddy.cn/v2/plugin/login/send-sms` 的 CORS 预检（OPTIONS）返回 404 且没有 `Access-Control-Allow-Origin`，带 Origin 的 POST 响应也没有该响应头。纯静态 PWA 无法读取响应，所以登录由**你私有仓库里的一个一次性 GitHub Actions 工作流**完成，中控只负责 dispatch 它。
 
 - 你的私有仓库需要有两个文件（模板见 [`examples/private-repo/`](./examples/private-repo/)，复制到仓库根目录与 `.github/workflows/` 即可）：
   - `login_action.py` —— 只用 Python 标准库；`ACTION=send` 调发送验证码接口，`ACTION=login` 用验证码换 `refresh_token/access_token` 并写入目标分片账号池后提交推送（按最新 main 重试，防止与签到任务冲突）。
-  - `.github/workflows/workbuddy-login.yml` —— `workflow_dispatch` 输入：`action`、`phone`、`sms_code`、`shard`、`label`；`permissions: contents: write`。
+    `ACTION=browser` 调用 WorkBuddy 官方插件授权接口申请一个一次性授权链接（写入私有仓库 `login-session.json`，不打印、不含令牌）；`ACTION=browser-finish` 轮询授权结果，成功后校验并写入账号池。浏览器授权不需要短信，也不会把任何令牌暴露给中控。
+  - `.github/workflows/workbuddy-login.yml` —— `workflow_dispatch` 输入：`action`、`phone`、`sms_code`、`session`、`shard`、`label`；`permissions: contents: write`。浏览器授权按 `session`（而非手机号）串行，避免同一账号的授权确认被并发取消。
 - 每次添加 / 重新登录约消耗 **2 次 dispatch**（发送验证码约 1 分钟 + 换令牌并写账号池约 1 分钟），仅登录时发生。
 - 短信验证码 **5 分钟内有效**，足够工作流排队+执行；中控会轮询该工作流最近运行（约 5 秒一次，最多约 3 分钟）显示排队/运行中/成功/失败。
 - `login_action.py` 的输出只显示脱敏手机号，`refresh_token` / `access_token` 只写入账号池文件，**不进入 workflow 输入或日志**。
 - `sms_code` 是 5 分钟短命验证码，会出现在**私有仓库**的 run 元数据与步骤 env 中（GitHub Actions 的平台行为）；因此仓库必须保持私有，且验证码用过即废。
 - 若手机号已在其它分片，`login` 会把它移入目标分片并保留原模式/启用状态，同时保留跨分片容量校验（每分片 ≤ 4）。
 - 发送/登录失败时，中控会读取失败 job 的日志（`GET actions/runs/{id}/jobs` → `GET actions/jobs/{id}/logs`），**只提取并显示关键那一行**（如「验证码发送失败：发送太频繁，请稍后再试」），不会展示整段日志。
+- 浏览器授权链接 5 分钟内有效；中控轮询 `login-session.json` 更新二维码/状态（约 2.5 秒一次），授权成功后自动刷新账号列表并删除会话文件。点「取消这次授权」会删除会话文件，链接立即失效。若官方返回风控/错误信息，会在界面显示原因，不会把令牌写进日志。
 - 「获取验证码」发送成功后按钮冷却 60 秒并显示倒计时，避免连续点击触发 WorkBuddy 官方限流；若失败原因含「发送太频繁」，界面会明确提示「上一次其实已经发送成功，请先看短信；等 1–2 分钟再试，只点一次」。
 - 即使发送失败，验证码输入框和「添加账号」按钮仍然可用：上一次发送可能其实已成功，用户可直接填写已收到的验证码提交（提交时若手机号与最近一次发送的不一致会要求重新获取）。
 - 连续快速点击时，中控在 `created_at ≥ 点击时间` 的运行里取**最早**的那条（才是本次 dispatch 触发的），避免把后一次点击的运行当成前一次的结果。
@@ -69,7 +72,7 @@
      - **Actions: Read and write**（列出运行、触发 `workflow_dispatch`）
      - **Workflows: Read and write**（新建/修改 `.github/workflows/` 下的文件需要）
    - 有效期按需设置，建议较短（如 30 天），并定期轮换。
-3. 用手机或电脑浏览器打开 <https://hrism37.github.io/workbuddy-console/>，粘贴 PAT，仓库可直接填 `owner/name`（或粘贴完整 GitHub 链接），也可以从「从令牌可见仓库选择」里点选；分支留空即用默认分支。点击「连接并加载」。
+3. 用手机或电脑浏览器打开 <https://hrism37.github.io/workbuddy-console/>，粘贴 PAT，仓库可直接填 `owner/name`（或粘贴完整 GitHub 链接），也可以从「从令牌可见仓库选择」里点选；分支留空即用默认分支。点击「连接并加载」。登录时可选择短信验证码，也可以在「浏览器授权登录」里生成二维码/链接。
 4. 想当 App 用：浏览器菜单里选「安装应用 / 添加到主屏幕」。之后可以离线打开页面外壳（数据读写仍需联网）。
 
 > 网络说明：GitHub REST API 支持浏览器跨域调用（CORS），本应用在浏览器内直接请求 `api.github.com`。若网络环境无法访问 GitHub，面板会提示网络错误；此时需要换网络或使用能访问 GitHub 的浏览器环境。
@@ -84,6 +87,7 @@
 - 不要把 `pool.json`、`pools/*.json`、`last-run*.json` 的内容贴到 issue、聊天、截图或任何公开位置。
 - 本仓库公开代码中**不包含任何秘密**：没有 PAT、refresh_token、access_token、真实手机号或真实账号池数据；示例与占位符（如 `13800000000`）都是明显的假值。
 - 短信验证码只出现在你私有仓库的 Actions 输入/运行记录中（5 分钟短命），登录脚本日志与中控界面只展示脱敏手机号；`refresh_token` 只写入账号池文件。
+- 浏览器授权只在私有仓库生成 `login-session.json`（5 分钟有效、仅含授权链接与状态，不含 `refresh_token` / `access_token`）；授权链接不会出现在日志或中控的提交信息中。请保持仓库私有，成功后中控会删除会话文件。
 - 本应用没有服务端，不收集、不上传任何数据；它只以你的 PAT 身份直接调用 GitHub API。
 - 不在 `localStorage` 之外持久化任何内容。Service Worker 不缓存 API 响应，也不做后台同步/推送。
 - `.gitignore` 已忽略本地的 `pool.json`、`pools/`、`last-run.json`、`last-runs/`、`data/`、`*.token` 等敏感文件；如果不小心在本地 clone 出这些文件，不会被误提交。
@@ -172,11 +176,11 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 ### 每次部署必须 bump 版本（缓存维护）
 
-GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v7`）：
+GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v11`）：
 
-1. `sw.js`：`var CACHE = 'wbc-shell-v9'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
-2. `index.html`：`<html data-build="v9">`、`styles.css?v=9`、`js/api.js?v=9`、`js/app.js?v=9` 以及页脚小字 `build v9` 同步更新；
-3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v9`。
+1. `sw.js`：`var CACHE = 'wbc-shell-v11'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=`（含 `js/qrcode.js`）同步更新；
+2. `index.html`：`<html data-build="v11">`、`styles.css?v=11`、`js/qrcode.js?v=11`、`js/api.js?v=11`、`js/app.js?v=11` 以及页脚小字 `build v11` 同步更新；
+3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v11`。
 
 `sw.js` 的导航与静态资源都采用 **network-first**（`fetch(..., {cache:'no-store'})` 绕过 HTTP 缓存，成功后写回新缓存，离线时回退缓存），所以只要 HTML 与资源 URL 的版本号变了，旧缓存会自动失效并被清理。用户侧若仍看到旧界面，做一次**强制刷新**（下拉刷新/清除该站点数据）或**无痕窗口**打开验证即可。
 
