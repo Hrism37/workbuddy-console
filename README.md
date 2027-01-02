@@ -174,9 +174,9 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v7`）：
 
-1. `sw.js`：`var CACHE = 'wbc-shell-v7'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
-2. `index.html`：`<html data-build="v7">`、`styles.css?v=7`、`js/api.js?v=7`、`js/app.js?v=7` 以及页脚小字 `build v7` 同步更新；
-3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v7`。
+1. `sw.js`：`var CACHE = 'wbc-shell-v8'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
+2. `index.html`：`<html data-build="v8">`、`styles.css?v=8`、`js/api.js?v=8`、`js/app.js?v=8` 以及页脚小字 `build v8` 同步更新；
+3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v8`。
 
 `sw.js` 的导航与静态资源都采用 **network-first**（`fetch(..., {cache:'no-store'})` 绕过 HTTP 缓存，成功后写回新缓存，离线时回退缓存），所以只要 HTML 与资源 URL 的版本号变了，旧缓存会自动失效并被清理。用户侧若仍看到旧界面，做一次**强制刷新**（下拉刷新/清除该站点数据）或**无痕窗口**打开验证即可。
 
