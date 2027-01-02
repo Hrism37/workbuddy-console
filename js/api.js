@@ -255,6 +255,7 @@
    * ------------------------------------------------------------------ */
   WB.shardWorkflowYaml = function (sh) {
     var name = String(sh.name);
+    var wfFile = (sh && sh.workflow) || ('workbuddy-shard-' + name + '.yml');
     var runner = Array.isArray(sh.runner) && sh.runner.length
       ? '[' + sh.runner.join(', ') + ']'
       : 'ubuntu-latest';
@@ -284,6 +285,8 @@
       '',
       'permissions:',
       '  contents: write',
+      '  actions: write',
+      '  issues: write',
       '',
       'concurrency:',
       '  group: workbuddy-' + name,
@@ -300,6 +303,8 @@
       '      WORKBUDDY_TIMEOUT: "5400"',
       '      WORKBUDDY_SHARD: "' + name + '"',
       "      WORKBUDDY_FORCE: ${{ inputs.force || github.event.client_payload.force || 'false' }}",
+      '      WORKFLOW_SHARD: "' + name + '"',
+      '      WORKFLOW_FILE: "' + wfFile + '"',
       '    steps:',
       '      - name: 拉取账号池与本仓库',
       '        uses: actions/checkout@v4',
@@ -360,6 +365,12 @@
       '          done',
       '          echo "推送失败"',
       '          exit 1',
+      '',
+      '      - name: 自动停用与跳过通知',
+      '        if: always()',
+      '        env:',
+      '          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}',
+      '        run: python3 autostop.py',
       ''
     ].join('\n');
   };
@@ -629,13 +640,38 @@
     throw lastErr;
   };
 
-  /** 触发 workflow_dispatch（返回 204 时 data 为 null） */
+  /** 启用被停用的工作流（需要 Actions 写权限；已启用时 GitHub 也返回成功） */
+  GhClient.prototype.enableWorkflow = async function (workflowFile) {
+    var wf = encodeURIComponent(workflowFile);
+    await this.request('PUT', this._url('/actions/workflows/' + wf + '/enable'));
+    return true;
+  };
+
+  /**
+   * 触发 workflow_dispatch（返回 204 时 data 为 null）。
+   * 签到工作流在今日全部完成后会自我停用，所以触发前先尝试启用；
+   * 若仍因工作流刚被停用而返回 409/422/403，则稍后重新启用再重试一次。
+   */
   GhClient.prototype.dispatchWorkflow = async function (workflowFile, inputs) {
     var wf = encodeURIComponent(workflowFile);
-    await this.request('POST', this._url('/actions/workflows/' + wf + '/dispatches'), {
-      ref: this.cfg.branch,
-      inputs: inputs
-    });
+    var body = { ref: this.cfg.branch, inputs: inputs };
+    try {
+      await this.enableWorkflow(workflowFile);
+    } catch (e) {
+      /* 启用失败不在这里抛出：已启用但 PAT 无 Actions 写权限时仍可直接 dispatch，失败交由下面统一处理 */
+    }
+    try {
+      await this.request('POST', this._url('/actions/workflows/' + wf + '/dispatches'), body);
+    } catch (e) {
+      if (!e || [403, 409, 422].indexOf(e.status) < 0) throw e;
+      await new Promise(function (resolve) { setTimeout(resolve, 1500); });
+      try {
+        await this.enableWorkflow(workflowFile);
+      } catch (e2) {
+        /* 保留下面重试 dispatch 的报错 */
+      }
+      await this.request('POST', this._url('/actions/workflows/' + wf + '/dispatches'), body);
+    }
     return true;
   };
 
