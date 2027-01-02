@@ -16,10 +16,31 @@
   var MAX_PER_SHARD = WB.DEFAULTS.maxAccountsPerShard;
   var LOGIN_WORKFLOW = 'workbuddy-login.yml';
   var LOGIN_WORKFLOW_PATH = '.github/workflows/' + LOGIN_WORKFLOW;
+  var LOGIN_SESSION_PATH = 'login-session.json';
   var POLL_INTERVAL = 5000;
   var POLL_LIMIT = 180000;
   // 账号卡片的 data-key 用临时句柄（不把真实手机号写进 DOM）
   var keyHandles = {};
+
+  function browserBlank() {
+    return {
+      stage: 'idle',
+      session: '',
+      shard: '',
+      label: '',
+      authUrl: '',
+      message: '',
+      msgType: '',
+      maskedOwner: '',
+      expiresAt: '',
+      expiresAtEpoch: 0,
+      runUrl: '',
+      pollTimer: 0,
+      gen: 0,
+      qrUrl: '',
+      successFinalized: false
+    };
+  }
 
   /* ------------------------------------------------------------------ *
    * 状态
@@ -49,6 +70,7 @@
     fileCheck: null,
     repos: [],
     sms: { stage: 'idle', phone: '', shard: '', label: '', sent: false, msg: '', msgType: '', runUrl: '', resendAt: 0 },
+    browser: browserBlank(),
     runMsg: '',
     runMsgType: '',
     triggerDiag: null
@@ -175,6 +197,7 @@
     state.runMsg = '';
     state.runMsgType = '';
     clearSmsState();
+    resetBrowserState();
     var patInput = $('inpPat');
     if (patInput) patInput.value = '';
     var branchInput = $('inpBranch');
@@ -266,6 +289,7 @@
       state.client = client;
       state.repoInfo = repo;
       state.connected = true;
+      resetBrowserState();
       saveCfgToStorage();
       savePatToStorage(token);
       $('inpPat').value = '';
@@ -318,6 +342,11 @@
       await checkRequiredFiles(client);
     } catch (e) {
       /* 必需文件检查失败不影响主流程 */
+    }
+    try {
+      await resumeBrowserSession();
+    } catch (e) {
+      /* 恢复授权会话失败不影响主流程 */
     }
   }
 
@@ -613,8 +642,8 @@
    * 读取失败运行的真实原因：只抓关键那一行，绝不整段粘贴日志
    * ------------------------------------------------------------------ */
   var SMS_FAIL_TIP = '上一次发送可能其实已成功，若已收到短信可直接填写验证码提交。';
-  var REASON_PRIMARY = /(验证码发送失败：|添加账号失败：|登录失败：|手机号格式不正确：|未知 ACTION：|WB[_:])/;
-  var REASON_SECONDARY = /(验证码已发送|登录成功：)/;
+  var REASON_PRIMARY = /(验证码发送失败：|添加账号失败：|登录失败：|手机号格式不正确：|未知 ACTION：|WB[_:]|生成授权链接失败：|浏览器授权失败：|授权会话失败：|授权会话已过期|授权会话不存在|授权会话缺少|授权凭据校验失败：|授权成功但|授权链接已生成但|目标分片不存在：|目标分片已停用：)/;
+  var REASON_SECONDARY = /(验证码已发送|登录成功：|授权成功：|该授权会话已完成)/;
 
   function sanitizeLogLine(line) {
     var s = String(line || '').replace(/\r/g, '').trim();
@@ -622,6 +651,7 @@
     s = s.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s*/, '');
     s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]+/g, '[已隐藏]');
     s = s.replace(/\bgithub_pat_[A-Za-z0-9_]+/g, '[已隐藏]');
+    s = s.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[已隐藏]');
     if (s.length > 300) s = s.slice(0, 300) + '…';
     return s;
   }
@@ -1230,6 +1260,582 @@
         smsFail(loginMsg, 'bad', run.html_url || '');
       }
     });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 浏览器授权登录：官方页面扫码/打开链接，Actions 只写私有会话文件
+   * ------------------------------------------------------------------ */
+  function browserProgressText(run) {
+    if (!run) return '正在触发 GitHub Actions…';
+    var st = String(run.status || '');
+    if (st === 'queued' || st === 'waiting' || st === 'pending' || st === 'requested') {
+      return 'GitHub Actions 排队中（通常 1 分钟内开始）…';
+    }
+    if (st === 'in_progress') return 'GitHub Actions 运行中…';
+    return '正在读取 GitHub Actions 结果…';
+  }
+
+  function newBrowserSessionId() {
+    var bytes = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+    else for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    var s = '';
+    for (var j = 0; j < bytes.length; j++) s += ('0' + bytes[j].toString(16)).slice(-2);
+    return s;
+  }
+
+  function browserActive() {
+    var st = state.browser && state.browser.stage;
+    return st === 'starting' || st === 'waiting' || st === 'pending' || st === 'finishing';
+  }
+
+  function browserCanFinish() {
+    var b = state.browser;
+    if (!b || !b.session) return false;
+    if (b.stage !== 'waiting' && b.stage !== 'pending') return false;
+    if (b.expiresAtEpoch && Math.floor(Date.now() / 1000) >= b.expiresAtEpoch) return false;
+    return true;
+  }
+
+  function browserExpired() {
+    var b = state.browser;
+    return !!(b && b.expiresAtEpoch && Math.floor(Date.now() / 1000) >= b.expiresAtEpoch);
+  }
+
+  function stopBrowserPolling() {
+    var b = state.browser;
+    if (!b) return;
+    if (b.pollTimer) { clearTimeout(b.pollTimer); b.pollTimer = 0; }
+    b.gen = (b.gen || 0) + 1;
+  }
+
+  function scheduleBrowserPoll(gen) {
+    var b = state.browser;
+    if (!b || b.gen !== gen) return;
+    if (b.stage !== 'waiting' && b.stage !== 'pending' && b.stage !== 'finishing') return;
+    if (b.pollTimer) { clearTimeout(b.pollTimer); b.pollTimer = 0; }
+    b.pollTimer = setTimeout(function () {
+      if (!state.browser || state.browser.gen !== gen) return;
+      state.browser.pollTimer = 0;
+      browserPollTick(gen);
+    }, 2500);
+  }
+
+  function restartBrowserPolling() {
+    stopBrowserPolling();
+    var b = state.browser;
+    if (b && (b.stage === 'waiting' || b.stage === 'pending' || b.stage === 'finishing')) {
+      scheduleBrowserPoll(b.gen);
+    }
+  }
+
+  function resetBrowserState() {
+    var old = state.browser;
+    if (old && old.pollTimer) clearTimeout(old.pollTimer);
+    var gen = ((old && old.gen) || 0) + 1;
+    state.browser = browserBlank();
+    state.browser.gen = gen;
+    var box = $('browserQrWrap');
+    if (box) box.innerHTML = '';
+    renderBrowser();
+  }
+
+  async function fetchBrowserSession(client) {
+    var c = client || state.client;
+    if (!c) return null;
+    var file;
+    try {
+      file = await c.getFile(LOGIN_SESSION_PATH);
+    } catch (e) {
+      return null;
+    }
+    if (!file || !file.exists) return null;
+    var d;
+    try { d = JSON.parse(file.text); } catch (e) { return null; }
+    if (!d || typeof d !== 'object' || !d.session) return null;
+    return d;
+  }
+
+  function applyBrowserSession(sess) {
+    if (!sess || !sess.session) return false;
+    var b = state.browser;
+    b.session = String(sess.session);
+    b.shard = String(sess.shard || b.shard || 'default');
+    b.label = String(sess.label || '');
+    b.authUrl = String(sess.authUrl || '');
+    b.message = String(sess.message || '');
+    b.maskedOwner = String(sess.maskedOwner || b.maskedOwner || '');
+    b.expiresAt = String(sess.expiresAt || '');
+    b.expiresAtEpoch = Number(sess.expiresAtEpoch || 0);
+    var status = String(sess.status || '');
+    if (status === 'waiting' || status === 'pending' || status === 'finishing') {
+      b.stage = status;
+      b.msgType = status === 'pending' ? 'warn' : '';
+    } else if (status === 'success') {
+      b.stage = 'success';
+      b.msgType = 'ok';
+      if (!b.message) b.message = '授权成功，账号已更新';
+    } else if (status === 'expired') {
+      b.stage = 'error';
+      b.msgType = 'warn';
+      b.authUrl = '';
+      b.message = b.message || '授权链接已过期，请重新生成';
+    } else if (status === 'error') {
+      b.stage = 'error';
+      b.msgType = 'bad';
+      b.authUrl = '';
+      b.message = b.message || '授权失败，请重新生成授权链接';
+    } else {
+      b.stage = 'waiting';
+      b.msgType = '';
+    }
+    if ((b.stage === 'waiting' || b.stage === 'pending') && browserExpired()) {
+      b.stage = 'error';
+      b.msgType = 'warn';
+      b.authUrl = '';
+      b.message = '授权链接已过期，请重新生成';
+    }
+    return true;
+  }
+
+  function renderBrowserQr(url) {
+    var box = $('browserQrWrap');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!url) return;
+    if (!window.qrcode) {
+      box.innerHTML = '<div class="hint">二维码组件未加载，请复制链接打开</div>';
+      return;
+    }
+    try {
+      var qr = window.qrcode(0, 'M');
+      qr.addData(url);
+      qr.make();
+      var count = qr.getModuleCount();
+      var cell = 4;
+      var margin = 2;
+      var size = (count + margin * 2) * cell;
+      var canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      canvas.setAttribute('aria-label', 'WorkBuddy 授权二维码');
+      var ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = '#0b0f14';
+      for (var r = 0; r < count; r++) {
+        for (var c = 0; c < count; c++) {
+          if (qr.isDark(r, c)) ctx.fillRect((c + margin) * cell, (r + margin) * cell, cell, cell);
+        }
+      }
+      box.appendChild(canvas);
+    } catch (e) {
+      box.innerHTML = '<div class="hint">二维码生成失败，请复制链接打开</div>';
+    }
+  }
+
+  function browserExpiryText(b) {
+    var epoch = Number(b.expiresAtEpoch || 0);
+    if (!epoch) return '';
+    var remain = epoch - Math.floor(Date.now() / 1000);
+    if (remain <= 0) return '授权链接已过期，请重新生成';
+    var m = Math.floor(remain / 60);
+    var s = remain % 60;
+    return '授权链接有效期至 ' + (b.expiresAt || '') + '（剩余 ' + m + ' 分 ' + (s < 10 ? '0' : '') + s + ' 秒）';
+  }
+
+  function renderBrowser() {
+    var b = state.browser || browserBlank();
+    var msgEl = $('browserMsg');
+    var wrap = $('browserLinkWrap');
+    var btnStart = $('btnBrowserStart');
+    var btnFinish = $('btnBrowserFinish');
+    var btnCancel = $('btnBrowserCancel');
+    var link = $('browserLink');
+    var qrWrap = $('browserQrWrap');
+    var expEl = $('browserExpiry');
+    if (!msgEl && !wrap && !btnStart) return;
+
+    var showLink = !!(b.authUrl && (b.stage === 'waiting' || b.stage === 'pending' || b.stage === 'finishing'));
+    if (wrap) wrap.hidden = !showLink;
+    if (msgEl) {
+      var html = h(b.message || '');
+      if (b.runUrl && /^https:\/\/github\.com\//.test(b.runUrl)) {
+        html += (b.message ? ' ' : '') +
+          '<a class="link" target="_blank" rel="noopener noreferrer" href="' + h(b.runUrl) + '">查看运行详情</a>';
+      }
+      msgEl.innerHTML = html;
+      msgEl.className = 'msg' + (b.msgType === 'bad' ? ' bad' : (b.msgType === 'ok' ? ' ok' : (b.msgType === 'warn' ? ' warn' : '')));
+    }
+    if (btnStart) {
+      if (!state.shards) state.shards = WB.normalizeShards(null);
+      btnStart.disabled = state.busy || !state.connected || b.stage === 'starting' || b.stage === 'finishing';
+      btnStart.textContent = b.stage === 'starting' ? '正在生成授权链接…' :
+        (b.stage === 'finishing' ? '正在确认授权…' :
+          ((b.stage === 'waiting' || b.stage === 'pending') ? '重新生成授权链接' : '生成授权链接'));
+    }
+    if (btnFinish) {
+      btnFinish.hidden = !showLink;
+      btnFinish.disabled = state.busy || b.stage === 'finishing' || !browserCanFinish();
+      btnFinish.textContent = b.stage === 'finishing' ? '正在确认授权…' : '我已完成授权';
+    }
+    if (btnCancel) {
+      btnCancel.hidden = !showLink;
+      btnCancel.disabled = state.busy || b.stage === 'finishing';
+    }
+    if (link) {
+      if (showLink) {
+        link.href = b.authUrl;
+        link.textContent = b.authUrl;
+      } else {
+        link.href = '#';
+        link.textContent = '';
+      }
+    }
+    if (showLink) {
+      if (b.qrUrl !== b.authUrl) {
+        renderBrowserQr(b.authUrl);
+        b.qrUrl = b.authUrl;
+      }
+    } else if (b.qrUrl) {
+      if (qrWrap) qrWrap.innerHTML = '';
+      b.qrUrl = '';
+    }
+    if (expEl) expEl.textContent = showLink ? browserExpiryText(b) : '';
+  }
+
+  async function finalizeBrowserSuccess() {
+    var b = state.browser;
+    if (!b) return;
+    if (b.successFinalized) { renderBrowser(); return; }
+    b.successFinalized = true;
+    var client = state.client;
+    var sessionId = b.session;
+    stopBrowserPolling();
+    b.stage = 'success';
+    b.msgType = 'ok';
+    b.authUrl = '';
+    b.expiresAt = '';
+    b.expiresAtEpoch = 0;
+    if (!b.message) b.message = '授权成功，账号已更新';
+    renderBrowser();
+    toast('授权成功，账号已更新', 'ok');
+    if (client) {
+      try {
+        await reloadAll();
+      } catch (e) {
+        toast('已授权，但刷新数据失败：' + errText(e), 'warn');
+      }
+      try {
+        var cur = await fetchBrowserSession(client);
+        if (cur && cur.session === sessionId) {
+          await client.deleteFile(LOGIN_SESSION_PATH, 'chore: 清理浏览器授权会话');
+        }
+      } catch (e) { /* 清理会话文件失败不影响授权结果 */ }
+    }
+    if (state.browser && state.browser.session === sessionId) renderBrowser();
+  }
+
+  async function browserPollTick(gen) {
+    var b = state.browser;
+    if (!b || b.gen !== gen) return;
+    if (b.stage !== 'waiting' && b.stage !== 'pending' && b.stage !== 'finishing') return;
+    var client = state.client;
+    if (!client) {
+      b.stage = 'error'; b.msgType = 'warn';
+      b.message = '连接已断开，请重新连接后刷新';
+      b.authUrl = '';
+      stopBrowserPolling();
+      renderBrowser();
+      return;
+    }
+    var sess = await fetchBrowserSession(client);
+    if (!state.browser || state.browser.gen !== gen || state.client !== client) return;
+    b = state.browser;
+    if (!sess) {
+      b.stage = 'error'; b.msgType = 'warn';
+      b.message = '授权会话文件 login-session.json 不存在，请重新生成授权链接';
+      b.authUrl = '';
+      stopBrowserPolling();
+      renderBrowser();
+      return;
+    }
+    if (sess.session !== b.session) {
+      b.stage = 'error'; b.msgType = 'warn';
+      b.message = '授权会话已被新的会话替换，请重新生成';
+      b.authUrl = '';
+      stopBrowserPolling();
+      renderBrowser();
+      return;
+    }
+    applyBrowserSession(sess);
+    b = state.browser;
+    if (b.stage === 'success') {
+      await finalizeBrowserSuccess();
+      return;
+    }
+    if (b.stage === 'error') {
+      stopBrowserPolling();
+      renderBrowser();
+      return;
+    }
+    renderBrowser();
+    scheduleBrowserPoll(gen);
+  }
+
+  async function resumeBrowserSession() {
+    var b = state.browser;
+    if (!b || (b.stage !== 'idle' && b.stage !== 'error')) return;
+    var client = state.client;
+    if (!client) return;
+    var sess = await fetchBrowserSession(client);
+    if (!state.browser || state.client !== client) return;
+    b = state.browser;
+    if (b.stage !== 'idle' && b.stage !== 'error') return;
+    if (!sess) return;
+    applyBrowserSession(sess);
+    b = state.browser;
+    renderBrowser();
+    if (b.stage === 'success') {
+      await finalizeBrowserSuccess();
+      return;
+    }
+    if (b.stage === 'waiting' || b.stage === 'pending' || b.stage === 'finishing') {
+      restartBrowserPolling();
+    }
+  }
+
+  function startBrowserLogin() {
+    return withBusy(async function () {
+      var client = state.client;
+      if (!client) throw new Error('连接已断开，请重新连接');
+      var shardName = $('inpBrowserShard') ? ($('inpBrowserShard').value || 'default') : 'default';
+      var sh = state.shards && state.shards.shards ? state.shards.shards[shardName] : null;
+      if (!sh) throw new Error('分片不存在：' + shardName);
+      if (sh.enabled === false) throw new Error('分片 ' + shardName + ' 已停用，请先启用或换一个分片');
+      var labelEl = $('inpBrowserLabel');
+      var label = labelEl ? labelEl.value.trim().slice(0, 40) : '';
+      if (browserActive() && !confirm('已有一个进行中的授权会话，重新生成会替换它。确认重新生成？')) return;
+      resetBrowserState();
+      var sessionId = newBrowserSessionId();
+      var b = state.browser;
+      b.stage = 'starting';
+      b.session = sessionId;
+      b.shard = shardName;
+      b.label = label;
+      b.message = '正在生成授权链接（GitHub Actions）…';
+      b.msgType = '';
+      renderBrowser();
+
+      var run;
+      try {
+        run = await pollLoginRun(
+          { action: 'browser', session: sessionId, shard: shardName, label: label },
+          function (r) {
+            if (!state.browser || state.browser.session !== sessionId) return;
+            state.browser.message = '正在生成授权链接：' + browserProgressText(r);
+            renderBrowser();
+          }
+        );
+      } catch (e) {
+        if (!state.browser || state.browser.session !== sessionId) return;
+        if (e && e.timeout) {
+          var sessT = await fetchBrowserSession(client);
+          if (state.browser && state.browser.session === sessionId && sessT && sessT.session === sessionId) {
+            applyBrowserSession(sessT);
+            b = state.browser;
+            if (b.stage === 'waiting' || b.stage === 'pending') {
+              restartBrowserPolling();
+              renderBrowser();
+              return;
+            }
+          }
+          b = state.browser;
+          b.stage = 'error'; b.msgType = 'warn';
+          b.message = '等待授权链接生成超时。请稍后点「刷新」查看 login-session.json 是否已生成；若仍没有，请重新生成。';
+          b.runUrl = e.run && e.run.html_url ? e.run.html_url : '';
+          renderBrowser();
+          return;
+        }
+        b = state.browser;
+        b.stage = 'error'; b.msgType = 'bad';
+        b.message = '生成授权链接失败：' + errText(e);
+        renderBrowser();
+        return;
+      }
+      if (state.client !== client || !state.browser || state.browser.session !== sessionId) return;
+      b = state.browser;
+      if (run.conclusion !== 'success') {
+        var reason = await fetchRunFailureReason(client, run);
+        if (state.client !== client || !state.browser || state.browser.session !== sessionId) return;
+        b = state.browser;
+        b.stage = 'error'; b.msgType = 'bad';
+        b.message = '生成授权链接失败：' + runFailText(run) + (reason ? '。失败原因：' + reason : '。请到 GitHub Actions 查看运行详情。');
+        b.runUrl = run.html_url || '';
+        renderBrowser();
+        return;
+      }
+      var sess = await fetchBrowserSession(client);
+      if (state.client !== client || !state.browser || state.browser.session !== sessionId) return;
+      if (!sess || sess.session !== sessionId) {
+        b = state.browser;
+        b.stage = 'error'; b.msgType = 'warn';
+        b.message = '工作流已完成，但没有找到授权会话文件 login-session.json。请确认登录工作流已更新，或重新生成。';
+        b.runUrl = run.html_url || '';
+        renderBrowser();
+        return;
+      }
+      applyBrowserSession(sess);
+      b = state.browser;
+      if (b.stage === 'success') { await finalizeBrowserSuccess(); return; }
+      if (b.stage === 'waiting' || b.stage === 'pending') {
+        restartBrowserPolling();
+        renderBrowser();
+      } else {
+        renderBrowser();
+      }
+    });
+  }
+
+  function finishBrowserLogin() {
+    return withBusy(async function () {
+      var client = state.client;
+      if (!client) throw new Error('连接已断开，请重新连接');
+      var b = state.browser;
+      if (!b || !b.session || !b.authUrl) throw new Error('当前没有进行中的授权会话，请先生成授权链接');
+      if (b.stage === 'success') return;
+      if (!browserCanFinish()) {
+        if (browserExpired()) throw new Error('授权链接已过期，请重新生成');
+        throw new Error('请等待授权链接生成后再确认');
+      }
+      var sessionId = b.session;
+      var shardName = b.shard || 'default';
+      var label = b.label || '';
+      stopBrowserPolling();
+      b.stage = 'finishing';
+      b.msgType = '';
+      b.message = '正在确认授权（通常 1 分钟内）…';
+      renderBrowser();
+      var run;
+      try {
+        run = await pollLoginRun(
+          { action: 'browser-finish', session: sessionId, shard: shardName, label: label },
+          function (r) {
+            if (!state.browser || state.browser.session !== sessionId) return;
+            if (state.browser.stage === 'success') return;
+            state.browser.message = '正在确认授权：' + browserProgressText(r);
+            state.browser.stage = 'finishing';
+            renderBrowser();
+          }
+        );
+      } catch (e) {
+        if (!state.browser || state.browser.session !== sessionId) return;
+        var sessT = await fetchBrowserSession(client);
+        if (state.browser && state.browser.session === sessionId && sessT && sessT.session === sessionId) {
+          applyBrowserSession(sessT);
+          if (state.browser.stage === 'success') { await finalizeBrowserSuccess(); return; }
+        }
+        b = state.browser;
+        if (b.stage === 'success') return;
+        b.stage = 'pending';
+        b.msgType = (e && e.timeout) ? 'warn' : 'bad';
+        b.message = (e && e.timeout)
+          ? '等待确认超时。请确认官方授权是否已完成，然后再次点击「我已完成授权」。'
+          : '确认授权失败：' + errText(e);
+        b.runUrl = e && e.run && e.run.html_url ? e.run.html_url : '';
+        if (browserCanFinish()) restartBrowserPolling();
+        renderBrowser();
+        return;
+      }
+      if (state.client !== client || !state.browser || state.browser.session !== sessionId) return;
+      var sess = await fetchBrowserSession(client);
+      if (state.client !== client || !state.browser || state.browser.session !== sessionId) return;
+      if (sess && sess.session === sessionId) applyBrowserSession(sess);
+      b = state.browser;
+      if (b.stage === 'success') { await finalizeBrowserSuccess(); return; }
+      if (run.conclusion !== 'success') {
+        var reason = await fetchRunFailureReason(client, run);
+        if (state.client !== client || !state.browser || state.browser.session !== sessionId) return;
+        b = state.browser;
+        b.stage = 'error'; b.msgType = 'bad';
+        b.message = '确认授权失败：' + runFailText(run) + (reason ? '。失败原因：' + reason : '。请到 GitHub Actions 查看运行详情。');
+        b.runUrl = run.html_url || '';
+        renderBrowser();
+        return;
+      }
+      if (b.stage === 'error') { renderBrowser(); return; }
+      if (!sess || sess.session !== sessionId) {
+        b.stage = 'error'; b.msgType = 'warn';
+        b.message = '授权已确认，但没有找到授权会话文件 login-session.json；请到 GitHub Actions 查看运行结果。';
+        b.runUrl = run.html_url || '';
+        renderBrowser();
+        return;
+      }
+      if (b.stage === 'success') { await finalizeBrowserSuccess(); return; }
+      b.stage = 'pending';
+      b.msgType = 'warn';
+      b.message = '尚未完成授权，请在官方页面完成授权后再次点击「我已完成授权」';
+      if (browserCanFinish()) restartBrowserPolling();
+      renderBrowser();
+    });
+  }
+
+  function cancelBrowserSession() {
+    return withBusy(async function () {
+      var client = state.client;
+      if (!client) throw new Error('连接已断开，请重新连接');
+      var b = state.browser;
+      if (!b || !b.session) return;
+      if (!confirm('取消这次浏览器授权？已生成的授权链接会失效。')) return;
+      var sessionId = b.session;
+      stopBrowserPolling();
+      b.message = '正在取消授权会话…';
+      b.msgType = '';
+      b.stage = 'finishing';
+      renderBrowser();
+      try {
+        var cur = await fetchBrowserSession(client);
+        if (cur && cur.session === sessionId) {
+          await client.deleteFile(LOGIN_SESSION_PATH, 'chore: 取消浏览器授权会话');
+        }
+      } catch (e) {
+        toast('取消时会话文件清理失败：' + errText(e), 'warn');
+      }
+      if (state.browser && state.browser.session === sessionId) {
+        resetBrowserState();
+        state.browser.message = '已取消这次授权';
+        state.browser.msgType = 'ok';
+        renderBrowser();
+      }
+    });
+  }
+
+  function copyBrowserLink() {
+    var url = state.browser && state.browser.authUrl;
+    if (!url) { toast('还没有授权链接，请先生成', 'warn'); return; }
+    function done(ok) {
+      toast(ok ? '已复制授权链接' : '复制失败，请长按链接手动复制', ok ? 'ok' : 'warn');
+    }
+    function fallback() {
+      var ok = false;
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = url;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (e) { ok = false; }
+      done(ok);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(function () { done(true); }, fallback);
+      return;
+    }
+    fallback();
   }
 
   /* ------------------------------------------------------------------ *
@@ -1887,7 +2493,7 @@
           (withCount ? '（' + n + '/' + MAX_PER_SHARD + tail + '）' : (tail ? '（已停用）' : '')) + '</option>';
       }).join('');
     }
-    ['inpAccShard', 'inpAdvShard'].forEach(function (id) {
+    ['inpAccShard', 'inpAdvShard', 'inpBrowserShard'].forEach(function (id) {
       var sel = $(id);
       if (!sel) return;
       var prev = sel.value;
@@ -1961,6 +2567,7 @@
     $('shardList').innerHTML = shards.map(shardCard).join('');
     renderShardSelects();
     renderSms();
+    renderBrowser();
 
     var runEl = $('runMsg');
     if (runEl) {
@@ -2093,6 +2700,38 @@
     $('btnLogin').addEventListener('click', function () {
       if (!state.busy) loginWithSms();
     });
+    var browserForm = $('browserForm');
+    if (browserForm) {
+      browserForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        if (!state.busy) startBrowserLogin();
+      });
+    }
+    var btnBrowserFinish = $('btnBrowserFinish');
+    if (btnBrowserFinish) {
+      btnBrowserFinish.addEventListener('click', function () {
+        if (!state.busy) finishBrowserLogin();
+      });
+    }
+    var btnBrowserCancel = $('btnBrowserCancel');
+    if (btnBrowserCancel) {
+      btnBrowserCancel.addEventListener('click', function () {
+        if (!state.busy) cancelBrowserSession();
+      });
+    }
+    var btnBrowserCopy = $('btnBrowserCopy');
+    if (btnBrowserCopy) {
+      btnBrowserCopy.addEventListener('click', function () {
+        copyBrowserLink();
+      });
+    }
+    var btnBrowserOpen = $('btnBrowserOpen');
+    if (btnBrowserOpen) {
+      btnBrowserOpen.addEventListener('click', function () {
+        var url = state.browser && state.browser.authUrl;
+        if (url) window.open(url, '_blank', 'noopener,noreferrer');
+      });
+    }
     $('btnRunNow').addEventListener('click', function () {
       if (!state.busy) runSelected();
     });
