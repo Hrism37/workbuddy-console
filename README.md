@@ -20,9 +20,9 @@
 | --- | --- |
 | 连接 | 粘贴自己的 GitHub PAT（fine-grained）+ 仓库 `owner/name`（默认 `Hrism37/workbuddy-auto`）+ 分支（默认 `main`）。连接时校验仓库可访问且为**私有**。 |
 | 添加账号 | 两步极简：填手机号、选分片（显示 `当前数/2`）、可选备注 →「获取验证码」→ 输入短信验证码 →「添加账号」。登录在私有仓库的 GitHub Actions 里完成，成功后账号出现在列表。 |
-| 账号列表 | 脱敏手机号（`前3****后4`）、今日已签徽章、模式切换（安全 / 高收益）、启用开关、移动分片、删除。 |
+| 账号列表 | 脱敏手机号（`前3****后4`）、今日已签徽章、连续失败 / 已自动跳过徽章与「恢复重试」、模式切换（安全 / 高收益）、启用开关、移动分片、删除。 |
 | 分片 / 服务器 | 列出分片（账号数/2、运行器）；新建分片（写 `shards.json` + `pools/<name>.json` + `.github/workflows/workbuddy-shard-<name>.yml`）；改名（显示名称）、启用/停用、删除；编辑运行器标签（`ubuntu-latest` 或 `self-hosted, <标签>`）。 |
-| 立即运行 | 选择分片 + 可选「强制全部」→ dispatch 对应 workflow（`force` / `upstream_ref`，默认分片另传 `shard` / `runner`）。 |
+| 立即运行 | 选择分片 + 可选「强制全部」→ 先尝试启用工作流（分片每日签完会自我停用），再 dispatch（`force` / `upstream_ref`，默认分片另传 `shard` / `runner`）；若仍因刚停用被拒，会稍后重新启用并重试一次。 |
 | 高级 | 默认折叠的「粘贴令牌导入」：支持 `手机号:refresh_token` 或 `手机号:access_token:refresh_token` 逐行批量导入；`upstream_ref` 设置；安全说明。 |
 | 数据读写 | GitHub Contents API：GET 取 base64 内容与 sha，PUT 带 sha 更新（UTF-8 base64）；写冲突（409/422）时自动重新读取并重试一次；所有提交信息使用中文 `chore:` / `feat:` 前缀，且只含脱敏手机号。 |
 
@@ -174,9 +174,9 @@ grep -RniE 'ghp_|github_pat_|refresh_token"\s*:\s*"[A-Za-z0-9]|1[3-9][0-9]{9}' .
 
 GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP 缓存会复用旧页面；Service Worker 如果只做 cache-first，旧 `app.js` / `styles.css` 也会一直被复用。因此**每次改动前端并部署时**都要同步改三处版本号（当前为 `v7`）：
 
-1. `sw.js`：`var CACHE = 'wbc-shell-v8'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
-2. `index.html`：`<html data-build="v8">`、`styles.css?v=8`、`js/api.js?v=8`、`js/app.js?v=8` 以及页脚小字 `build v8` 同步更新；
-3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v8`。
+1. `sw.js`：`var CACHE = 'wbc-shell-v9'` 里的版本号加一，并把 `SHELL` 列表里的 `?v=` 同步更新；
+2. `index.html`：`<html data-build="v9">`、`styles.css?v=9`、`js/api.js?v=9`、`js/app.js?v=9` 以及页脚小字 `build v9` 同步更新；
+3. 部署后用 `curl https://hrism37.github.io/workbuddy-console/` 验证页面含新的 `?v=` 与 `build` 标识，并 `curl .../sw.js` 确认 `wbc-shell-v9`。
 
 `sw.js` 的导航与静态资源都采用 **network-first**（`fetch(..., {cache:'no-store'})` 绕过 HTTP 缓存，成功后写回新缓存，离线时回退缓存），所以只要 HTML 与资源 URL 的版本号变了，旧缓存会自动失效并被清理。用户侧若仍看到旧界面，做一次**强制刷新**（下拉刷新/清除该站点数据）或**无痕窗口**打开验证即可。
 
@@ -212,6 +212,7 @@ GitHub Pages 的 HTML 响应带 `cache-control: max-age=600`，浏览器 HTTP �
 
 - **仅浏览器直连 GitHub**：需要浏览器能访问 `api.github.com`；不提供代理或代理配置。
 - **没有服务端调度**：签到的定时执行仍由你仓库里已有的 GitHub Actions 工作流负责，本应用只负责管理数据与手动触发。
+- **分片工作流会自动停用/启用**：每个分片当日全部账号签完由 `autostop.py` 自我停用，避免后续定时空跑耗分钟；每天 03:30 与 09:30（北京时间）由 `workbuddy-wake.yml` 的 `wake.py` 按账号池状态重新启用或停用。连续 3 天（`WORKBUDDY_AUTO_SKIP_DAYS`）失败的账号会被自动跳过并发 GitHub issue 通知，面板点「恢复重试」或开关重新启用即可恢复；重新短信登录也会清空失败计数。
 - **短信登录依赖私有仓库工作流**：浏览器无法直接调 WorkBuddy 登录接口（无 CORS），所以每个账号的「获取验证码 + 添加」各触发一次 Actions，单次约 1–3 分钟；离线或 Actions 不可用时无法添加账号。失败时界面会给出工作流失败原因与运行详情链接；更具体的原因（验证码过期 / 分片已满等）请点开运行日志查看。
 - **PAT 不能自动续期**：过期后需要重新生成并粘贴。
 - **改分片名为显示名称**：分片标识（决定工作流/池/记录文件路径）创建后不可改，避免破坏仓库内路径；显示名称与启用/停用、运行器标签可改。
