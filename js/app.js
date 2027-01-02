@@ -1038,86 +1038,92 @@
   }
 
   function sendSmsCode() {
-    return withBusy(async function () {
-      var phone = $('inpPhone').value.trim();
-      var shardName = $('inpAccShard').value || 'default';
-      var label = $('inpLabel').value.trim().slice(0, 40);
-      var sms = state.sms;
+    var phone = $('inpPhone').value.trim();
+    var shardName = $('inpAccShard').value || 'default';
+    var label = $('inpLabel').value.trim().slice(0, 40);
+    var sms = state.sms;
+    if (sms.stage === 'sending') return;
 
-      if (!WB.isPhone(phone)) return smsFail('请输入正确的 11 位手机号');
-      var sh = state.shards.shards[shardName];
-      if (!sh) return smsFail('分片不存在：' + shardName + '，请先新建分片');
-      if (sh.enabled === false) return smsFail('分片 ' + shardName + ' 已停用，请先启用或换一个分片');
-      var target = state.pools[shardName] || WB.normalizePool(null);
-      if (!target.accounts[phone] && WB.poolCount(target) >= MAX_PER_SHARD) {
-        return smsFail('分片 ' + shardName + ' 已满（' + MAX_PER_SHARD + '/' + MAX_PER_SHARD + '）。请新建分片，或把账号移到其它分片');
-      }
+    if (!WB.isPhone(phone)) return smsFail('请输入正确的 11 位手机号');
+    var sh = state.shards.shards[shardName];
+    if (!sh) return smsFail('分片不存在：' + shardName + '，请先新建分片');
+    if (sh.enabled === false) return smsFail('分片 ' + shardName + ' 已停用，请先启用或换一个分片');
+    var target = state.pools[shardName] || WB.normalizePool(null);
+    if (!target.accounts[phone] && WB.poolCount(target) >= MAX_PER_SHARD) {
+      return smsFail('分片 ' + shardName + ' 已满（' + MAX_PER_SHARD + '/' + MAX_PER_SHARD + '）。请新建分片，或把账号移到其它分片');
+    }
 
-      sms.stage = 'sending';
-      sms.sent = false;
-      sms.phone = phone;
-      sms.shard = shardName;
-      sms.label = label;
-      sms.msg = '正在触发 GitHub Actions（发送验证码）…';
-      sms.msgType = '';
-      sms.runUrl = '';
-      renderSms();
+    sms.stage = 'sending';
+    sms.sent = false;
+    sms.phone = phone;
+    sms.shard = shardName;
+    sms.label = label;
+    sms.msg = '正在后台发送验证码（不用等）：手机收到短信后可直接填写验证码并点「添加账号」。';
+    sms.msgType = '';
+    sms.runUrl = '';
+    renderSms();
 
-      var run;
+    // 后台触发并跟踪发送结果：不占用 busy，验证码输入框和「添加账号」始终可用
+    var gen = (sms.gen = (sms.gen || 0) + 1);
+    (async function () {
+      function stale() { return state.sms !== sms || sms.gen !== gen; }
       try {
-        run = await pollLoginRun(
+        var run = await pollLoginRun(
           { action: 'send', phone: phone, shard: shardName, label: label },
           function (r) {
-            sms.msg = loginProgressText(r);
+            if (stale()) return;
+            sms.msg = '正在后台发送验证码：' + loginProgressText(r) + '（收到短信即可直接填写）';
             renderSms();
           }
         );
+        if (stale()) return;
+        if (run.conclusion === 'success') {
+          sms.stage = 'sent';
+          sms.sent = true;
+          sms.msg = '验证码已发送（5 分钟内有效），请输入短信验证码。';
+          sms.msgType = 'ok';
+          sms.runUrl = '';
+          sms.resendAt = Date.now() + 60000;
+          startResendCountdown();
+          var codeEl = $('inpCode');
+          if (codeEl) codeEl.focus();
+          renderSms();
+        } else {
+          var sendReason = await fetchRunFailureReason(state.client, run);
+          if (stale()) return;
+          var tooFrequent = /发送太频繁/.test(sendReason);
+          var sendMsg = '发送验证码失败：' + runFailText(run) + '。';
+          if (sendReason) {
+            sendMsg += '失败原因：' + sendReason + '。';
+            if (tooFrequent) {
+              sendMsg += 'WorkBuddy 官方接口限流：上一次其实已经发送成功，请先看短信；等 1–2 分钟再试，只点一次。';
+            }
+          } else {
+            sendMsg += '常见原因：发送太频繁、手机号不可用，或登录工作流未正确配置。';
+          }
+          sendMsg += SMS_FAIL_TIP;
+          smsFail(sendMsg, 'bad', run.html_url || '');
+          if (tooFrequent) {
+            sms.resendAt = Date.now() + 60000;
+            startResendCountdown();
+          }
+        }
       } catch (e) {
+        if (stale()) return;
         if (e && e.timeout) {
           sms.stage = 'sent';
           sms.sent = true;
-          sms.msg = '等待结果超时。若手机已收到验证码，可直接输入验证码并点「添加账号」；否则请稍后重试。';
+          sms.msg = '等待 GitHub Actions 结果超时。若手机已收到验证码，可直接输入验证码并点「添加账号」；否则可稍后再点「获取验证码」。';
           sms.msgType = 'warn';
           sms.runUrl = e.run && e.run.html_url ? e.run.html_url : '';
           sms.resendAt = Date.now() + 60000;
           startResendCountdown();
+          renderSms();
           return;
         }
         smsFail('发送验证码失败：' + errText(e));
-        return;
       }
-
-      if (run.conclusion === 'success') {
-        sms.stage = 'sent';
-        sms.sent = true;
-        sms.msg = '验证码已发送（5 分钟内有效），请输入短信验证码。';
-        sms.msgType = 'ok';
-        sms.runUrl = '';
-        // 成功发送后冷却 60 秒，避免立刻再点触发 WorkBuddy 官方限流
-        sms.resendAt = Date.now() + 60000;
-        startResendCountdown();
-        var codeEl = $('inpCode');
-        if (codeEl) codeEl.focus();
-      } else {
-        var sendReason = await fetchRunFailureReason(state.client, run);
-        var tooFrequent = /发送太频繁/.test(sendReason);
-        var sendMsg = '发送验证码失败：' + runFailText(run) + '。';
-        if (sendReason) {
-          sendMsg += '失败原因：' + sendReason + '。';
-          if (tooFrequent) {
-            sendMsg += 'WorkBuddy 官方接口限流：上一次其实已经发送成功，请先看短信；等 1–2 分钟再试，只点一次。';
-          }
-        } else {
-          sendMsg += '常见原因：发送太频繁、手机号不可用，或登录工作流未正确配置。';
-        }
-        sendMsg += SMS_FAIL_TIP;
-        smsFail(sendMsg, 'bad', run.html_url || '');
-        if (tooFrequent) {
-          sms.resendAt = Date.now() + 60000;
-          startResendCountdown();
-        }
-      }
-    });
+    })();
   }
 
   function loginWithSms() {
@@ -1130,13 +1136,10 @@
 
       if (!WB.isPhone(phone)) return smsFail('请输入正确的 11 位手机号');
       if (!/^\d{4,8}$/.test(code)) return smsFail('请输入 4–8 位数字验证码');
-      // 放宽：发送失败后仍允许直接填写验证码提交（上一次可能其实已发送成功）。
-      // 只有手机号和最近一次发送的手机号不一致时才要求重新获取。
-      if (sms.phone && sms.phone !== phone) {
-        return smsFail('手机号已更改，请先点「获取验证码」，收到短信后再提交');
-      }
       if (!state.shards.shards[shardName]) return smsFail('分片不存在：' + shardName);
 
+      // 作废仍在后台轮询的发送任务，避免覆盖本次登录状态
+      var gen = (sms.gen = (sms.gen || 0) + 1);
       sms.stage = 'logging';
       sms.msg = '正在验证并添加账号（GitHub Actions）…';
       sms.msgType = '';
@@ -1861,19 +1864,18 @@
     var logging = sms.stage === 'logging';
     var waitSec = sms.resendAt ? Math.ceil((sms.resendAt - Date.now()) / 1000) : 0;
     var cooling = waitSec > 0;
-    // 发送失败时也允许手动填写验证码（上一次发送可能其实已成功）
-    var allowCode = sms.sent || sms.stage === 'failed';
-    btnSend.disabled = busy || cooling;
+    // 任何情况下都允许输入验证码；只有 busy（正在验证）时才禁用提交按钮
+    btnSend.disabled = busy || cooling || sending;
     btnSend.textContent = cooling
       ? '重新获取验证码（' + waitSec + ' 秒）'
       : (sending ? '正在发送…' : (sms.sent ? '重新获取验证码' : '获取验证码'));
     var btnLogin = $('btnLogin');
     if (btnLogin) {
-      btnLogin.disabled = busy || !allowCode;
+      btnLogin.disabled = busy;
       btnLogin.textContent = logging ? '正在验证并添加…' : '添加账号';
     }
     var inpCode = $('inpCode');
-    if (inpCode) inpCode.disabled = !allowCode;
+    if (inpCode) inpCode.disabled = false;
     var msgEl = $('smsMsg');
     if (msgEl) {
       var html = h(sms.msg || '');
@@ -2024,7 +2026,7 @@
     $('addAccountForm').addEventListener('submit', function (ev) {
       ev.preventDefault();
       if (state.busy) return;
-      if (state.sms.sent && $('inpCode').value.trim()) loginWithSms();
+      if ($('inpCode').value.trim()) loginWithSms();
       else sendSmsCode();
     });
     $('advImportForm').addEventListener('submit', function (ev) {
@@ -2051,7 +2053,7 @@
         if (sms.sent && sms.phone !== inpPhone.value.trim()) {
           sms.sent = false;
           sms.stage = 'idle';
-          sms.msg = '手机号已更改，请重新获取验证码。';
+          sms.msg = '手机号已更改：可直接填写该手机号收到的验证码提交。';
           sms.msgType = 'warn';
           sms.runUrl = '';
           renderSms();
